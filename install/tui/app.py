@@ -569,10 +569,13 @@ class Console:
             self.log_scroll = self.log_unseen = 0
 
     def close(self):
+        """Close the log, and reap the servers this console started that
+        have ended; those still serving run on, in sessions of their own."""
         with self.lock:
             if self.log_tail is not None:
                 self.log_tail.close()
                 self.log_tail = None
+            self.children = [child for child in self.children if child.poll() is None]
 
     def say(self, text, style=ACCENT):
         self.message = (text, style, time.monotonic() + MESSAGE_SECONDS)

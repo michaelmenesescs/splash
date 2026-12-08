@@ -1,7 +1,7 @@
 """The console's commands: `splash status | models | logs | start | stop`,
 each the same call the full-screen console makes, and `splash tui`, that
-console. Each takes --runtime (auto, source or installed; SPLASH_RUNTIME)
-where it reads or starts a server.
+console. Each takes --runtime (auto, source or installed; SPLASH_RUNTIME):
+the Splash whose servers, models and settings it reads.
 
     splash status [--port P] [--json]
     splash models [--json]
@@ -111,14 +111,13 @@ def _parser(command):
         if command == "start"
         else None,
     )
-    if command != "logs":
-        parser.add_argument(
-            "--runtime",
-            choices=settings.RUNTIMES,
-            help="the Splash it runs: this checkout's (source), the installed "
-            "release (installed), or the checkout's once it has an engine, else "
-            "the installed one (auto; default: SPLASH_RUNTIME, else the settings')",
-        )
+    parser.add_argument(
+        "--runtime",
+        choices=settings.RUNTIMES,
+        help="the Splash it runs: this checkout's (source), the installed "
+        "release (installed), or the checkout's once it has an engine, else "
+        "the installed one (auto; default: SPLASH_RUNTIME, else the settings')",
+    )
     if command in ("status", "start", "stop", "tui"):
         parser.add_argument(
             "--port",

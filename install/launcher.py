@@ -662,30 +662,10 @@ def _local_path(value):
     return str(path.parent.resolve() / path.name)
 
 
-def parse_args(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    client_args = []
-    is_client = bool(argv and argv[0] in clients.INSTALL_URLS)
-    if not is_client and "--" in argv:
-        boundary = argv.index("--")
-        argv, client_args = argv[:boundary], argv[boundary + 1 :]
-    parser = _Parser(
-        prog="splash",
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "Quick start:\n"
-            "  splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M\n"
-            "  splash opencode  # in another terminal, after Ready\n\n"
-            "Use splash serve --help for server settings. An agent command takes\n"
-            "--port PORT for a server on another port and passes every other\n"
-            "argument, including --help, to the installed agent. To pass the\n"
-            "agent's own --port, start its arguments with --:\n"
-            "  splash opencode --port 8001 -- --port 4096"
-        ),
-    )
-    parser.add_argument("--version", action="version", version=_version())
-    commands = parser.add_subparsers(dest="command", required=True)
+def add_serve_parser(commands):
+    """Add serve's parser, every option of `splash serve` in its help group,
+    to the subcommands `commands`, and return it: parse_args and the console
+    (install/tui) read the one option surface."""
     server = commands.add_parser(
         "serve",
         help="run the local server; Ctrl+C stops it",
@@ -761,6 +741,34 @@ def parse_args(argv=None):
         f"HTTP port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
     )
     serve_options.add_serve_arguments(server, groups)
+    return server
+
+
+def parse_args(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    client_args = []
+    is_client = bool(argv and argv[0] in clients.INSTALL_URLS)
+    if not is_client and "--" in argv:
+        boundary = argv.index("--")
+        argv, client_args = argv[:boundary], argv[boundary + 1 :]
+    parser = _Parser(
+        prog="splash",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Quick start:\n"
+            "  splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M\n"
+            "  splash opencode  # in another terminal, after Ready\n\n"
+            "Use splash serve --help for server settings. An agent command takes\n"
+            "--port PORT for a server on another port and passes every other\n"
+            "argument, including --help, to the installed agent. To pass the\n"
+            "agent's own --port, start its arguments with --:\n"
+            "  splash opencode --port 8001 -- --port 4096"
+        ),
+    )
+    parser.add_argument("--version", action="version", version=_version())
+    commands = parser.add_subparsers(dest="command", required=True)
+    add_serve_parser(commands)
     for name in clients.INSTALL_URLS:
         client = commands.add_parser(
             name,

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Serve in the foreground, or connect an installed agent to the local server."""
+"""Serve in the foreground, start and watch a server from the console, or
+connect an installed agent to the local server."""
 
 import argparse
 import contextlib
@@ -43,6 +44,18 @@ STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 # an installer removing its scratch folder does (within 0.1 s here), before
 # it is killed.
 HELD_STOP_SECONDS = 2
+
+
+# The console's commands (install/tui): the server's state, its models and
+# log, and a start or stop of it in the background, as text or full screen.
+CONSOLE_COMMANDS = {
+    "tui": "full-screen console: status, options, profiles, logs and models",
+    "status": "the state of the server on a port",
+    "models": "the models installed on this Mac",
+    "logs": "print or follow the server's log",
+    "start": "start a profile, or serve options, in the background",
+    "stop": "stop the server on a port",
+}
 
 
 class LauncherError(RuntimeError):
@@ -769,6 +782,10 @@ def parse_args(argv=None):
     parser.add_argument("--version", action="version", version=_version())
     commands = parser.add_subparsers(dest="command", required=True)
     add_serve_parser(commands)
+    # Listed for --help alone: main hands each to the console, which parses
+    # its own arguments.
+    for name, summary in CONSOLE_COMMANDS.items():
+        commands.add_parser(name, help=summary, add_help=False)
     for name in clients.INSTALL_URLS:
         client = commands.add_parser(
             name,
@@ -852,6 +869,11 @@ def _serve_port(argv):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] and argv[0] in CONSOLE_COMMANDS:
+        # Imported here: serve and the agent commands start without it.
+        from .tui import cli
+
+        return cli.main(argv)
     try:
         args = parse_args(argv)
     except ArgumentRefusal as refusal:

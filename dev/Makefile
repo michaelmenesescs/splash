@@ -141,12 +141,12 @@ test-python: install-development $(TARGET)
 		$(PYTHON) -m unittest discover -s dev/tests -t . -p '$(PYTHON_TEST_PATTERN)')
 
 check-python: install-development test-python
-	$(PYTHON) -m compileall -q server install/*.py \
+	$(PYTHON) -m compileall -q server install \
 		dev/tools dev/tests dev/benchmarks
 	$(PYTHON) -m ruff check --config dev/ruff.toml server \
-		install/*.py dev/tools dev/tests dev/benchmarks
+		install dev/tools dev/tests dev/benchmarks
 	$(PYTHON) -m ruff format --check --config dev/ruff.toml server \
-		install/*.py dev/tools dev/tests dev/benchmarks
+		install dev/tools dev/tests dev/benchmarks
 
 # It parses the server's sources, which need the environment's Python
 # (3.12-3.14); BUILD_ID_PYTHON, the build tools' python3, may be Xcode's 3.9.

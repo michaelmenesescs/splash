@@ -5,6 +5,9 @@ These documents run from using Splash to working on it:
 - [Server](server.md): building and running Splash, its server's options, where
   models are kept, API model aliases, reasoning and thinking settings, agent
   launchers, and upgrading.
+- [Console](tui.md): `splash tui`, the full-screen console, and `splash status`,
+  `models`, `logs`, `start` and `stop`: profiles, every serve option, the logs
+  and a server started in the background.
 - [API](api.md): the endpoints, request fields and limits, sampling, streaming,
   tool calls, structured output, images and PDFs, status and errors.
 - [Models](models.md): the model formats Splash loads, drafts, vision, chat

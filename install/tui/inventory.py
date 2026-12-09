@@ -76,10 +76,36 @@ def selecting_options(link, record):
     return None
 
 
+def native_context(link):
+    """The context window the model of the assembly at `link` was made
+    for: `max_position_embeddings` of its target configuration (the
+    assembly's config.json), under text_config for Qwen and Inkling 2, flat
+    for Flint, as gguf.model_config writes it from a GGUF's context_length
+    and as an MLX release ships it. 262,144 for Qwen3.8-27B. None where the
+    configuration does not say."""
+    try:
+        config = json.loads((Path(link) / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    text = config.get("text_config")
+    for each in (text if isinstance(text, dict) else {}, config):
+        window = each.get("max_position_embeddings")
+        if type(window) is int and window > 0:
+            return window
+    return None
+
+
 def installed(models_root):
     """The installations under `models_root` whose files are all on this
     Mac, by model then link: dicts of id, family, format, path, bytes,
-    draft, resident and the options that select it (None where none do)."""
+    draft, resident and the options that select it (None where none do);
+    and, from its record, its native context, whether it reasons (the
+    record's `reasoning.thinks`; True where the record predates the key,
+    as every family Splash serves does) and whether it takes images (a
+    vision_format other than none: a --language-only selection is an
+    assembly of its own, recorded without one)."""
     entries = []
     for link in models.selection_links(Path(models_root)):
         record = assembly.recorded(link)
@@ -101,6 +127,10 @@ def installed(models_root):
                 "resident": assembly.is_held(link.resolve()),
                 "link": str(link),
                 "options": options,
+                "context": native_context(link),
+                "reasoning": (record.get("reasoning") or {}).get("thinks", True)
+                is not False,
+                "vision": record["vision_format"] != "none",
             }
         )
     entries.sort(key=lambda entry: (entry["id"], entry["link"]))

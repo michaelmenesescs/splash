@@ -24,7 +24,7 @@ from pathlib import Path
 
 from .. import paths
 from . import config as settings
-from . import engines, form, inventory, logs, render, runtime
+from . import engines, form, inventory, logs, piconfig, render, runtime
 from .render import (
     ACCENT,
     ACCENT_STRONG,
@@ -540,6 +540,7 @@ FOOTERS = {
         ("f", "free"),
         ("space", "library"),
         ("e", "profile"),
+        ("p", "pi config"),
         ("s", "refresh"),
     ),
 }
@@ -1607,6 +1608,8 @@ class Console:
             )
         elif key == "f":
             self.confirm_free()
+        elif key == "p":
+            self.sync_pi()
         elif row is None:
             return
         elif key == "enter":
@@ -1638,6 +1641,24 @@ class Console:
                 else "pbcopy is not available",
                 ACCENT if shutil.which("pbcopy") else ERROR,
             )
+
+    def sync_pi(self):
+        """p: write pi's models.json from the engines, which is the one place
+        the file comes from (piconfig): the ids, windows and names this Mac
+        can serve, and nothing hand-kept to drift."""
+
+        def work():
+            path = piconfig.models_path()
+            existing = piconfig.read(path)
+            sources = piconfig.gather(
+                self.runtime, self.config, self.library, existing
+            )
+            result = piconfig.run(sources, path, write_file=True)
+            self.say(result.summary(), ACCENT)
+            if result.warning:
+                self.say(result.warning, ERROR)
+
+        self.run_in_background("writing pi's models.json", work)
 
     def activate(self, row):
         """enter on a row: make its model resident in its engine. A profile

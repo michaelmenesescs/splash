@@ -8,6 +8,7 @@ the Splash whose servers, models and settings it reads.
     splash logs [--install] [-n N] [-f] [PATH]
     splash start [PROFILE | serve options…] [--port P]
     splash stop [--port P]
+    splash pi-config [--json | --write | --check] [--file PATH]
     splash tui [--port P] [--dump [--size COLSxROWS] [--screen NAME]]
 
 `start` runs serve in the background, its output appended to the server
@@ -24,10 +25,11 @@ import json
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from .. import launcher
 from . import config as settings
-from . import engines, form, inventory, logs, render, runtime
+from . import engines, form, inventory, logs, piconfig, render, runtime
 
 # The lines `splash logs` prints unless -n says otherwise, as tail does.
 DEFAULT_LINES = 10
@@ -167,6 +169,25 @@ def _parser(command):
             help="print each line as it is written, until Ctrl+C",
         )
         parser.add_argument("path", nargs="?", help="another log to read")
+    if command == "pi-config":
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            help="the generated provider blocks alone, as JSON",
+        )
+        parser.add_argument(
+            "--write",
+            action="store_true",
+            help="write them into the file; it is kept as models.json.bak",
+        )
+        parser.add_argument(
+            "--check",
+            action="store_true",
+            help="print what differs and exit 1 where the file is behind",
+        )
+        parser.add_argument(
+            "--file", metavar="PATH", help="another models.json (default: pi's)"
+        )
     if command == "tui":
         parser.add_argument(
             "--dump",
@@ -578,6 +599,37 @@ def start_lmstudio(name, values, args, ctx):
     return 0
 
 
+def pi_config(args, ctx):
+    """`splash pi-config`: the providers these engines imply, printed as the
+    file they make, written into pi's own, or checked against it. 0 in step,
+    1 behind, or a file the generator will not rewrite."""
+    path = Path(args.file).expanduser() if args.file else piconfig.models_path()
+    try:
+        existing = piconfig.read(path)
+        sources = piconfig.gather(
+            ctx.runtime, ctx.config, ctx.lms().library(), existing
+        )
+        result = piconfig.run(sources, path, write_file=args.write)
+    except piconfig.PiConfigError as refused:
+        error(str(refused))
+        return 1
+    if args.json:
+        print(json.dumps(piconfig.generate(sources), indent=2))
+        return 0
+    if not (args.write or args.check):
+        print(json.dumps(result.body, indent=2))
+        return 0
+    for line in result.changes:
+        print(line)
+    if args.write:
+        print(f"Wrote {render.home(result.path)} · {result.summary()}")
+    else:
+        print(result.summary())
+    if result.warning:
+        print(result.warning)
+    return 1 if args.check and result.changes else 0
+
+
 def stop(args, ctx):
     port = args.port or ctx.config.port
     stopped, owner = runtime.stop(ctx.runtime, port)
@@ -660,4 +712,6 @@ def main(argv):
         return start(args, rest, ctx)
     if command == "stop":
         return stop(args, ctx)
+    if command == "pi-config":
+        return pi_config(args, ctx)
     return tui(args, ctx)

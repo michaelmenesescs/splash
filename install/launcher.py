@@ -55,6 +55,7 @@ CONSOLE_COMMANDS = {
     "logs": "print or follow the server's log",
     "start": "start a profile, or serve options, in the background",
     "stop": "stop the server on a port",
+    "pi-config": "print, write or check pi's models.json, from the engines",
 }
 
 

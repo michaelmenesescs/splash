@@ -192,6 +192,36 @@ then, if any. A key, option or value the console does not know is refused
 with the file's path and what is wrong, and a file that does not parse is
 reported: neither is ever rewritten. Serve does not read the file.
 
+## pi's models.json
+
+pi names a model by an id its `~/.pi/agent/models.json` holds, and sends that
+id alone; an id no engine answers to is a 404 whatever the profile says. The
+file is therefore generated from the engines, not kept by hand:
+
+```
+splash pi-config            the file the engines imply, as JSON
+splash pi-config --json     the two provider blocks alone
+splash pi-config --write    into pi's models.json (kept as models.json.bak, 0600)
+splash pi-config --check    exit 1 and a line per difference
+```
+
+`p` on the Models screen runs the same write and reports it. Splash's entries
+come from what is installed, each under the id the profile that starts it
+answers with (`--served-model-name` where one sets it, else its `--model`),
+plus the ids a running server reports and the ids of profiles whose model is
+not installed yet — `splash start` installs it, so pi can already name it. The
+window is the profile's `--max-context`, else the model's own. LM Studio's
+entries come from `lms ls --json`, by modelKey, named as LM Studio displays
+them, with the window a profile's `-c` sets, else pi's 128,000: pi compacts at
+a distance from the window it is told, so capacity (1M on a 25 GB model) is
+never written. Embeddings appear in neither: pi has no entry for one and would
+offer it as a chat model.
+
+Everything the generator does not own survives a write: other providers, a
+hand-set `reasoning`, `thinkingLevelMap`, `compat`. `--check` also names a
+`settings.json` default that the new set lacks, which is the state where a
+bare `pi` fails at its first request.
+
 ## Commands
 
 | Command | Does | Exit |
@@ -200,6 +230,7 @@ reported: neither is ever rewritten. Serve does not read the file.
 | `splash models [--json]` | both engines' models | 0 |
 | `splash logs [--install] [-n N] [-f] [PATH]` | the last N lines (10), then each line as written with `-f` | 0, 1 no such file |
 | `splash start [PROFILE \| serve options…] [--port P]` | serve in the background, until ready; an LM Studio profile, `lms load` | 0 ready, 1 failed, the port taken or the memory rule refused, 2 options refused |
+| `splash pi-config [--json \| --write \| --check] [--file PATH]` | pi's models.json from the engines: print it, write it, or report what differs | 0 in step, 1 behind |
 | `splash stop [--port P]` | SIGTERM to the port's server, until its lock is free (30 s) | 0, 1 still held |
 
 `start` appends serve's output to the server log under a line naming the

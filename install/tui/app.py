@@ -2640,6 +2640,23 @@ class Console:
             cells.append((pad + text if align == ">" else text + pad, style))
         return cells
 
+    def answers_as(self, row):
+        """The id the row's engine answers on /v1/models with: the loaded
+        model's, else the one its next start would take -- a profile's
+        `--served-model-name`, since a Hub-served model otherwise reports its
+        repository id and every client set to the short name 404s."""
+        if row.loaded is not None:
+            return row.loaded.id
+        values = self.config.profiles.get(row.tag) if row.tag else None
+        if row.engine == engines.LMSTUDIO:
+            if values and values.get("identifier"):
+                return values["identifier"]
+            return row.model.id if row.model else row.id
+        values = values or (row.entry or {}).get("options") or {}
+        names = values.get("--served-model-name") or []
+        names = [names] if isinstance(names, str) else names
+        return names[-1] if names else (values.get("--model") or row.id)
+
     def row_detail(self, row, width):
         """The lines about the focused row: where it lives, what it is,
         the id it answers to, the command that loads it."""
@@ -2666,14 +2683,26 @@ class Console:
                 pairs.append(("File", render.home(row.entry["path"])))
             if row.entry.get("draft"):
                 pairs.append(("Draft", draft_label(row.entry["draft"])))
-        if row.state in (RESIDENT, LOADED):
+        answers = self.answers_as(row)
+        if answers:
             endpoint = (
                 f"127.0.0.1:{self.port}"
                 if row.engine == engines.SPLASH
                 else (self.lms_state.endpoint if self.lms_state else "")
             )
-            answers = row.loaded.id if row.loaded else row.id
-            pairs.append(("Answers as", f"{answers} on http://{endpoint}/v1"))
+            pairs.append(
+                (
+                    "Answers as" if row.state in (RESIDENT, LOADED) else "Would serve",
+                    f"{answers} on http://{endpoint}/v1" if endpoint else answers,
+                )
+            )
+            # What a client types for this row. pi sends the model id its
+            # picker names and nothing else, so an id the running server does
+            # not report is a 404 however the profile is set.
+            provider = "splash" if row.engine == engines.SPLASH else "lmstudio"
+            pairs.append(
+                ("From pi", f"pi --provider {provider} --model {answers}")
+            )
         large = engines.is_large(row.kind, row.bytes)
         pairs.append(
             (
@@ -2688,8 +2717,8 @@ class Console:
                 (
                     [
                         ("  ", PLAIN),
-                        (label.ljust(11), DIM),
-                        (render.clip_middle(value, width - 14), PLAIN),
+                        (label.ljust(12), DIM),
+                        (render.clip_middle(value, width - 15), PLAIN),
                     ],
                     False,
                 )
@@ -2807,8 +2836,8 @@ class Console:
                 (
                     [
                         ("  ", PLAIN),
-                        (label.ljust(11), DIM),
-                        (render.clip_middle(value, width - 14), PLAIN),
+                        (label.ljust(12), DIM),
+                        (render.clip_middle(value, width - 15), PLAIN),
                     ],
                     False,
                 )

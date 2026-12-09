@@ -1,0 +1,52 @@
+[
+  {
+    "type": "llm",
+    "modelKey": "qwen3.8-27b-abliterated",
+    "format": "gguf",
+    "displayName": "Huihui Qwen3.8 27B Abliterated UD",
+    "publisher": "huihui-ai",
+    "path": "huihui-ai/Qwen3.8-27B-abliterated-GGUF/Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf",
+    "sizeBytes": 17378626464,
+    "indexedModelIdentifier": "huihui-ai/Qwen3.8-27B-abliterated-GGUF/Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf",
+    "deviceIdentifier": null,
+    "architecture": "qwen35",
+    "engine": "llama.cpp",
+    "identifier": "chat",
+    "ttlMs": 3600000,
+    "lastUsedTime": 1796774347983,
+    "maxContextLength": 262144,
+    "contextLength": 32768,
+    "status": "idle",
+    "queued": 0,
+    "parallel": null,
+    "engineConfigFileEnabled": false,
+    "vision": false,
+    "paramsString": "27B"
+  },
+  {
+    "type": "embedding",
+    "modelKey": "text-embedding-nomic-embed-text-v1.5",
+    "format": "gguf",
+    "displayName": "Nomic Embed Text v1.5",
+    "publisher": "nomic-ai",
+    "path": "nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.Q4_K_M.gguf",
+    "sizeBytes": 84106624,
+    "indexedModelIdentifier": "nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.Q4_K_M.gguf",
+    "deviceIdentifier": null,
+    "architecture": "nomic-bert",
+    "quantization": {
+      "name": "Q4_K_M",
+      "bits": 4
+    },
+    "engine": "llama.cpp",
+    "identifier": "splash-fixture-embed",
+    "ttlMs": 120000,
+    "lastUsedTime": 1796774347983,
+    "maxContextLength": 2048,
+    "contextLength": 2048,
+    "status": "idle",
+    "queued": 0,
+    "parallel": null,
+    "engineConfigFileEnabled": false
+  }
+]

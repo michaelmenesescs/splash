@@ -95,6 +95,46 @@ class ConfigTests(unittest.TestCase):
         )
         self.refused({"profiles": {"p": {"--allowed-origin": "*"}}}, "a list of text")
 
+    def test_profiles_name_their_engine(self):
+        config = settings.Config(path=self.path)
+        config.profiles = {
+            "35b": {"engine": "splash", "--model": "local/qwen4-35b-a3b"},
+            "27b": {"--model": "local/qwen3.8-27b", "--kv-format": "int8"},
+            "chat": {
+                "engine": "lmstudio",
+                "model": "qwen3.8-27b-abliterated",
+                "context": 32768,
+                "ttl": 3600,
+                "gpu": "max",
+            },
+        }
+        settings.save(config)
+        stored = json.loads(self.path.read_text())["profiles"]
+        # An LM Studio profile is kept whole; a Splash one keeps its engine
+        # where it names it, and loses its options at their default.
+        self.assertEqual(stored["chat"], config.profiles["chat"])
+        self.assertEqual(stored["35b"], config.profiles["35b"])
+        self.assertEqual(stored["27b"], {"--model": "local/qwen3.8-27b"})
+        loaded = settings.load(self.path)
+        self.assertEqual(settings.engine_of(loaded.profiles["chat"]), "lmstudio")
+        self.assertEqual(settings.engine_of(loaded.profiles["27b"]), "splash")
+
+    def test_an_lmstudio_profile_is_checked(self):
+        def profile(**values):
+            return {"profiles": {"chat": {"engine": "lmstudio", **values}}}
+
+        self.refused(profile(), "needs a model")
+        self.refused(profile(model="m", context="32k"), "context is a positive integer")
+        self.refused(profile(model="m", ttl=0), "ttl is a positive integer")
+        self.refused(profile(model="m", gpu="all"), "gpu is max, off or a ratio")
+        self.refused(
+            profile(model="m", **{"--max-memory": "48G"}), "takes no --max-memory"
+        )
+        self.refused(
+            {"profiles": {"p": {"engine": "ollama", "model": "m"}}},
+            "engine must be splash or lmstudio",
+        )
+
     def test_a_corrupt_file_is_reported(self):
         self.refused('{"version": 1, "profiles": {', "is not JSON")
         self.refused("[]", "not a JSON object")

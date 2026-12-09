@@ -1,8 +1,10 @@
 """The console's settings: paths.DATA/tui.json, which only the console reads
 (serve never does). Mode 0600, since a profile may hold an API key. Its
 keys: version, runtime (auto, source or installed), port, logs (server and
-install), profiles (name -> {flag: value}) and last, the profile `splash
-start` starts without one named.
+install), profiles and last, the profile `splash start` starts without one
+named. A profile is Splash's, {flag: value} of serve's options, or LM
+Studio's, {"engine": "lmstudio", "model": KEY, "identifier", "context",
+"ttl", "gpu"}: what `lms load` takes.
 
 A file the console cannot read whole is refused, never rewritten: a key it
 does not know, a profile option serve does not take, or JSON that does not
@@ -21,7 +23,7 @@ from pathlib import Path
 from server import serve_options
 
 from .. import paths
-from . import form
+from . import engines, form
 
 VERSION = 1
 PATH = paths.DATA / "tui.json"
@@ -36,6 +38,10 @@ DEFAULT_LOGS = {
 }
 # A profile's name, as `splash start NAME` takes it: never an option.
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
+# The engine a profile applies to: Splash's serve options by flag, or the
+# five keys of an `lms load` (engines.profile_argv), model alone required.
+ENGINES = (engines.SPLASH, engines.LMSTUDIO)
+LMSTUDIO_KEYS = ("engine", "model", "identifier", "context", "ttl", "gpu")
 
 
 class ConfigError(Exception):
@@ -58,10 +64,48 @@ class Config:
             "port": self.port,
             "logs": dict(self.logs),
             "profiles": {
-                name: form.elided(values) for name, values in self.profiles.items()
+                name: stored(values) for name, values in self.profiles.items()
             },
             "last": self.last,
         }
+
+
+def engine_of(values):
+    """The engine a profile applies to: splash unless it names another."""
+    return values.get("engine", engines.SPLASH)
+
+
+def stored(values):
+    """A profile as the file keeps it: an LM Studio one whole, a Splash
+    one without the options at their default."""
+    if engine_of(values) == engines.LMSTUDIO:
+        return {key: values[key] for key in LMSTUDIO_KEYS if key in values}
+    kept = form.elided(values)
+    return {"engine": engines.SPLASH, **kept} if "engine" in values else kept
+
+
+def check_lmstudio(name, values):
+    """An LM Studio profile's values: model text, identifier text, context
+    and ttl positive integers, gpu as `lms load --gpu` takes it."""
+    if unknown := sorted(set(values) - set(LMSTUDIO_KEYS)):
+        raise ConfigError(
+            f"profile {name!r}: an lmstudio profile takes no {', '.join(unknown)} "
+            f"(it takes {', '.join(LMSTUDIO_KEYS[1:])})"
+        )
+    for key in ("model", "identifier"):
+        if key in values and not (isinstance(values[key], str) and values[key]):
+            raise ConfigError(f"profile {name!r}: {key} is the text of a name")
+    if "model" not in values:
+        raise ConfigError(f"profile {name!r}: an lmstudio profile needs a model")
+    for key in ("context", "ttl"):
+        if key in values and not (type(values[key]) is int and values[key] > 0):
+            raise ConfigError(f"profile {name!r}: {key} is a positive integer")
+    if "gpu" in values:
+        try:
+            engines.check_gpu(values["gpu"])
+        except ValueError as error:
+            raise ConfigError(f"profile {name!r}: {error}") from None
+    return values
 
 
 def check_name(name):
@@ -80,7 +124,16 @@ def check_profile(name, values):
     the rest. ConfigError names the first that is not."""
     if not isinstance(values, dict):
         raise ConfigError(f"profile {name!r} is not an object of options")
+    engine = engine_of(values)
+    if engine not in ENGINES:
+        raise ConfigError(
+            f"profile {name!r}: engine must be {' or '.join(ENGINES)}, not {engine!r}"
+        )
+    if engine == engines.LMSTUDIO:
+        return check_lmstudio(name, values)
     for flag, value in values.items():
+        if flag == "engine":
+            continue
         try:
             each = form.field(flag)
         except KeyError:

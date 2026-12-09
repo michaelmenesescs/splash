@@ -9,6 +9,8 @@ from pathlib import Path
 from install.tui import app, form, render, runtime
 from install.tui import config as settings
 
+from .tui_fake_lms import FakeLMS
+
 SIZES = ((80, 24), (120, 40))
 
 
@@ -49,7 +51,8 @@ class ConsoleTests(unittest.TestCase):
         Path(config.logs["server"]).write_text(
             "starting\nmodel ready\nserving requests\n"
         )
-        self.console = app.Console(run, config)
+        self.lms = FakeLMS()
+        self.console = app.Console(run, config, lmstudio=self.lms.adapter())
         self.addCleanup(self.console.close)
         self.console.refresh(inventory_too=True)
 
@@ -274,7 +277,8 @@ class ConsoleStartTests(unittest.TestCase):
         }
         config.profiles = {"a": {"--model": "local/a"}, "b": {"--model": "local/b"}}
         settings.save(config)
-        self.console = app.Console(self.run_, config)
+        self.lms = FakeLMS()
+        self.console = app.Console(self.run_, config, lmstudio=self.lms.adapter())
         self.addCleanup(self.console.close)
         self.addCleanup(runtime.stop, self.run_, self.port, seconds=5)
 

@@ -397,8 +397,10 @@ class LMStudio:
 def splash_state(state, entries, port):
     """Splash on `port` as an EngineState, from runtime.state's `state` and
     the installations (inventory.installed): the model a server holds, by
-    the id /v1/models gives, with the bytes it holds now (/status's
-    memory_actual), else its installation's."""
+    the id /v1/models gives, weighed by its weights' bytes, as LM Studio's
+    sizeBytes weighs its own. Splash maps its weights whole, and /status's
+    memory_actual counts its allocations alone (2.0 GB beside a 26.7 GB
+    model here), so that is the weight only of a model not installed."""
     phase = state.get("phase")
     held = phase not in (None, "stopped", "failed") and state.get("model")
     loaded = []
@@ -412,8 +414,8 @@ def splash_state(state, entries, port):
                 model=state["model"],
                 engine=SPLASH,
                 kind="llm",
-                bytes=(state.get("memory") or {}).get("used_bytes")
-                or (installed or {}).get("bytes"),
+                bytes=(installed or {}).get("bytes")
+                or (state.get("memory") or {}).get("used_bytes"),
                 context=(state.get("context") or {}).get("limit"),
                 status=phase,
             )

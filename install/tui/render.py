@@ -99,6 +99,28 @@ def size_text(count):
     return f"{count} B"
 
 
+def memory_text(count):
+    """Bytes of memory as About This Mac counts them, in units of 2^30 it
+    calls GB: this Mac's 68,719,476,736 bytes are its 64 GB. The Models
+    screen weighs each model in it too, so that its rows add up to its
+    memory line: a 26.7 GB file in Finder is 24.9 GB there."""
+    if count is None:
+        return "—"
+    value = count / 2**30
+    return (
+        f"{value:.0f} GB" if value >= 10 and value == int(value) else f"{value:.1f} GB"
+    )
+
+
+def tokens_text(count):
+    """A context in tokens as a column shows it: 32k, 131k, 1M."""
+    if not count:
+        return "—"
+    if count >= 2**20 and count % 2**20 == 0:
+        return f"{count // 2**20}M"
+    return f"{round(count / 1024)}k" if count >= 1024 else str(count)
+
+
 def duration_text(seconds):
     if seconds is None:
         return "—"

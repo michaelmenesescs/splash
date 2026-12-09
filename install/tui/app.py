@@ -12,16 +12,19 @@ from __future__ import annotations
 
 import collections
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from .. import paths
 from . import config as settings
-from . import form, inventory, logs, render, runtime
+from . import engines, form, inventory, logs, render, runtime
 from .render import (
     ACCENT,
     ACCENT_STRONG,
@@ -49,6 +52,12 @@ LOG_LINES = 10000
 # which a start or stop changes.
 STATE_SECONDS = 1.0
 INVENTORY_SECONDS = 15.0
+# Seconds between probes of LM Studio: two runs of `lms` of 0.2 s each, so
+# no more often than every 3 s.
+ENGINE_SECONDS = 3.0
+# The library rows the Models screen shows before space shows them all:
+# 3, which leaves the loaded and the profiles in view on 80 by 24.
+LIBRARY_PREVIEW = 3
 # Seconds a message stays on the rule above the keys.
 MESSAGE_SECONDS = 6.0
 # The phases of a start, as the serve record names them, and the dot each
@@ -92,6 +101,43 @@ def copy_to_clipboard(text):
     except (OSError, subprocess.SubprocessError):
         return False
     return True
+
+
+# The rows of the Models screen, one model each, of either engine: its
+# state, as the STATE column words it.
+RESIDENT = "resident"  # Splash's server holds it
+LOADED = "loaded"  # LM Studio holds it
+PROFILE = "profile"  # a profile names it; nothing holds it
+INSTALLED = "installed"  # Splash has it installed; no profile names it
+LIBRARY = "library"  # in LM Studio's library; nothing holds it
+
+
+@dataclass
+class Row:
+    engine: str
+    # The profile's name, or "" where no profile names the model.
+    tag: str
+    id: str
+    state: str
+    bytes: int | None = None
+    format: str | None = None
+    family: str | None = None
+    context: int | None = None
+    kind: str = "llm"
+    # Where it came from: a Splash installation (inventory.installed's
+    # dict), an LM Studio library entry, a model held.
+    entry: dict | None = None
+    model: engines.Model | None = None
+    loaded: engines.Loaded | None = None
+    # The phase of Splash's server where it holds this row's model.
+    phase: str | None = None
+
+
+def profile_name(key):
+    """A profile name for the LM Studio model `key`: its characters a name
+    may not hold as '-', cut to 32 (config.NAME)."""
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", key).strip("-.") or "model"
+    return name[:32].rstrip("-.")
 
 
 # -- modals -------------------------------------------------------------------
@@ -451,8 +497,14 @@ SCREEN_KEYS = {
     ),
     "models": (
         ("↑↓ j k", "move"),
-        ("enter", "the profile of this model, new if none"),
-        ("y", "copy the profile's command line"),
+        ("enter", "make it resident in its engine (start or load)"),
+        ("u", "unload it, or stop Splash's server"),
+        ("x", "stop its engine: Splash's server, or LM Studio's models"),
+        ("f", "free memory: unload every LM Studio model"),
+        ("space", "show or hide the rest of the library"),
+        ("e", "edit its profile, made if none"),
+        ("y", "copy the command that loads it"),
+        ("s", "read both engines again"),
     ),
 }
 FOOTERS = {
@@ -481,13 +533,29 @@ FOOTERS = {
         ("D", "delete"),
     ),
     "logs": (("/", "filter"), ("p", "pause"), ("g G", "top end"), ("f", "file")),
-    "models": (("enter", "profile"), ("y", "copy command")),
+    "models": (
+        ("enter", "load"),
+        ("u", "unload"),
+        ("x", "stop"),
+        ("f", "free"),
+        ("space", "library"),
+        ("e", "profile"),
+        ("s", "refresh"),
+    ),
 }
 
 
 class Console:
-    def __init__(self, run, config, *, port=None, config_error=None):
+    def __init__(self, run, config, *, port=None, config_error=None, lmstudio=None):
         self.runtime = run
+        # LM Studio, through `lms`; the tests give one that answers from
+        # recorded output.
+        self.lmstudio = engines.LMStudio() if lmstudio is None else lmstudio
+        self.lms_state = None
+        self.library = []
+        self.engines_at = 0.0
+        self.library_open = False
+        self.machine_memory = engines.machine_memory()
         self.config = config
         self.config_error = config_error
         self.port = port or config.port
@@ -505,8 +573,16 @@ class Console:
         self.inventory_at = 0.0
         # The servers this console started, reaped as they end.
         self.children = []
-        # Options: the profile edited, its saved values and the draft.
-        self.profile = config.last or next(iter(config.profiles), None)
+        # Options: the Splash profile edited, its saved values and the draft.
+        self.profile = next(
+            (
+                name
+                for name in (config.last, *config.profiles)
+                if name in config.profiles
+                and settings.engine_of(config.profiles[name]) == engines.SPLASH
+            ),
+            None,
+        )
         self.load_draft()
         self.option_index = 0
         self.option_scroll = 0
@@ -539,7 +615,10 @@ class Console:
                 others.append((port, other["phase"]))
         with self.lock:
             self.state, self.memory_free, self.other_ports = state, memory_free, others
-        if inventory_too or time.monotonic() - self.inventory_at > INVENTORY_SECONDS:
+        inventory_due = (
+            inventory_too or time.monotonic() - self.inventory_at > INVENTORY_SECONDS
+        )
+        if inventory_due:
             installed = inventory.installed(self.runtime.models)
             drafts = (
                 inventory.drafts() if not self.drafts or inventory_too else self.drafts
@@ -547,6 +626,23 @@ class Console:
             with self.lock:
                 self.models, self.drafts = installed, drafts
                 self.inventory_at = time.monotonic()
+        if inventory_too or time.monotonic() - self.engines_at > ENGINE_SECONDS:
+            self.refresh_lmstudio(library=inventory_due or not self.library)
+
+    def refresh_lmstudio(self, *, library=False):
+        """Probe LM Studio, and read its library where asked."""
+        state = self.lmstudio.probe()
+        listed = self.lmstudio.library() if library else self.library
+        with self.lock:
+            self.lms_state, self.library = state, listed
+            self.engines_at = time.monotonic()
+
+    def engine_states(self):
+        """Both engines now, Splash first."""
+        lms = self.lms_state or engines.EngineState(
+            engines.LMSTUDIO, False, failure="reading"
+        )
+        return [engines.splash_state(self.state or {}, self.models, self.port), lms]
 
     def poll_logs(self):
         with self.lock:
@@ -596,13 +692,138 @@ class Console:
         return int(text) if text else self.config.port
 
     def serving(self, values):
-        """Whether the server on the console's port serves `values`."""
+        """Whether the server on the console's port serves `values`, or LM
+        Studio holds the model of an LM Studio profile."""
+        if settings.engine_of(values) == engines.LMSTUDIO:
+            return self.lms_loaded(values) is not None
         state = self.state or {}
         return (
             state.get("phase") not in (None, "stopped", "failed")
             and state.get("model") == values.get("--model")
             and self.profile_port(values) == self.port
         )
+
+    def lms_loaded(self, values):
+        """What LM Studio holds of an LM Studio profile: the model loaded
+        under its identifier, or its model loaded under its own key."""
+        identifier = values.get("identifier") or values.get("model")
+        for each in self.lms_state.loaded if self.lms_state else []:
+            if each.id == identifier:
+                return each
+        return None
+
+    def model_rows(self):
+        """The Models screen's rows: Splash's profiles, then the
+        installations no profile names; LM Studio's models held, its
+        profiles, then its library. Each model once, by its profile where
+        one names it."""
+        state = self.state or {}
+        rows = []
+        named = set()
+        by_id = {entry["id"]: entry for entry in self.models}
+        for name, values in self.config.profiles.items():
+            if settings.engine_of(values) != engines.SPLASH:
+                continue
+            entry = by_id.get(values.get("--model"))
+            named.add(values.get("--model"))
+            serving = self.serving(values)
+            context = values.get("--max-context")
+            rows.append(
+                Row(
+                    engines.SPLASH,
+                    name,
+                    values.get("--model") or "(no --model)",
+                    RESIDENT if serving else PROFILE,
+                    bytes=(entry or {}).get("bytes"),
+                    format=(entry or {}).get("format"),
+                    family=(entry or {}).get("family"),
+                    context=int(context)
+                    if context and context.isdigit()
+                    else (state.get("context") or {}).get("limit")
+                    if serving
+                    else None,
+                    entry=entry,
+                    phase=state.get("phase") if serving else None,
+                )
+            )
+        served = state.get("model") if state.get("pid") else None
+        for entry in self.models:
+            if entry["id"] in named:
+                continue
+            held = entry["resident"] or entry["id"] == served
+            rows.append(
+                Row(
+                    engines.SPLASH,
+                    "",
+                    entry["id"],
+                    RESIDENT if held else INSTALLED,
+                    bytes=entry["bytes"],
+                    format=entry["format"],
+                    family=entry["family"],
+                    entry=entry,
+                    phase=state.get("phase") if held else None,
+                )
+            )
+        library = {model.id: model for model in self.library}
+        profiles = {
+            name: values
+            for name, values in self.config.profiles.items()
+            if settings.engine_of(values) == engines.LMSTUDIO
+        }
+        shown = set()
+        loaded = self.lms_state.loaded if self.lms_state else []
+        for each in loaded:
+            model = library.get(each.model)
+            tag = next(
+                (
+                    name
+                    for name, values in profiles.items()
+                    if (values.get("identifier") or values["model"]) == each.id
+                ),
+                "",
+            )
+            shown.add(each.model)
+            rows.append(self._lms_row(tag, each.model, LOADED, model, each))
+        for name, values in profiles.items():
+            if self.lms_loaded(values) is not None:
+                continue
+            shown.add(values["model"])
+            model = library.get(values["model"])
+            row = self._lms_row(name, values["model"], PROFILE, model, None)
+            row.context = values.get("context") or row.context
+            rows.append(row)
+        rest = [model for model in self.library if model.id not in shown]
+        # Language models first, larger first; embeddings after them.
+        rest.sort(key=lambda m: (m.kind == engines.EMBEDDING, -(m.bytes or 0), m.id))
+        for model in rest:
+            rows.append(self._lms_row("", model.id, LIBRARY, model, None))
+        return rows
+
+    def _lms_row(self, tag, key, state, model, loaded):
+        return Row(
+            engines.LMSTUDIO,
+            tag,
+            loaded.id if loaded else key,
+            state,
+            bytes=(model.bytes if model else None)
+            or (loaded.bytes if loaded else None),
+            format=model.format if model else None,
+            family=model.family if model else None,
+            context=loaded.context if loaded else (model.context if model else None),
+            kind=(model or loaded).kind if (model or loaded) else "llm",
+            model=model,
+            loaded=loaded,
+        )
+
+    def visible_rows(self):
+        """The rows the Models screen lists: the library past its first
+        LIBRARY_PREVIEW hidden until space shows it. (rows, hidden)."""
+        rows = self.model_rows()
+        if self.library_open:
+            return rows, 0
+        library = [row for row in rows if row.state == LIBRARY]
+        hidden = set(map(id, library[LIBRARY_PREVIEW:]))
+        return [row for row in rows if id(row) not in hidden], len(hidden)
 
     # -- actions ---------------------------------------------------------------
 
@@ -633,7 +854,7 @@ class Console:
         self.busy = what
         threading.Thread(target=run, daemon=True).start()
 
-    def start_profile(self, name):
+    def start_profile(self, name, leaving=()):
         values = self.config.profiles.get(name)
         if values is None:
             self.say(f"no profile {name}", ERROR)
@@ -648,6 +869,8 @@ class Console:
             return
 
         def work():
+            if not self.free(leaving):
+                return
             if runtime.holder(self.runtime, port) is not None:
                 self.busy = f"stopping the server on :{port}"
                 stopped, owner = runtime.stop(self.runtime, port)
@@ -693,18 +916,188 @@ class Console:
         self.run_in_background(f"starting {name}", work)
 
     def confirm_start(self, name):
+        """Start the profile `name` in its engine, after one question where
+        something must leave first: the server on its port, which serves
+        one model, and every large model the memory rule says must go."""
         values = self.config.profiles.get(name, {})
+        if settings.engine_of(values) == engines.LMSTUDIO:
+            self.confirm_load(values["model"], profile=name)
+            return
         port = self.profile_port(values)
         owner = runtime.holder(self.runtime, port)
-        if owner is None:
+        entry = next(
+            (each for each in self.models if each["id"] == values.get("--model")),
+            None,
+        )
+        splash = self.engine_states()[0]
+        keeping = (
+            {(engines.SPLASH, each.id) for each in splash.loaded}
+            if port == self.port
+            else set()
+        )
+        leaving = engines.conflicts(
+            self.engine_states(),
+            engines.SPLASH,
+            "llm",
+            (entry or {}).get("bytes"),
+            keeping=keeping,
+        )
+        if owner is None and not leaving:
             self.start_profile(name)
             return
+        actions = []
+        if owner is not None:
+            actions.append(
+                f"stop {owner.get('model', 'the server')} (pid {owner.get('PID')}) on :{port}"
+            )
         self.modal = ConfirmModal(
             "Start " + name,
-            f"Splash serves one model on a port: stop {owner.get('model', 'the server')} "
-            f"(pid {owner.get('PID')}) on :{port}, then start {name}?",
-            lambda: self.start_profile(name),
-            verb="stop it and start",
+            self.question(owner is not None, leaving, actions, f"start {name}"),
+            lambda: self.start_profile(name, leaving),
+            verb="yes, " + ("free it and start" if leaving else "stop it and start"),
+        )
+
+    def question(self, one_per_port, leaving, actions, then):
+        """The one question before a start or load: why, what leaves, what
+        comes: "One large model fits in 64 GB at a time: unload chat (16.2
+        GB) from LM Studio, then start 35b?"
+        """
+        reasons = []
+        if one_per_port:
+            reasons.append("Splash serves one model on a port")
+        if leaving:
+            reasons.append(
+                f"one large model fits in {render.memory_text(self.machine_memory)} at a time"
+                if self.machine_memory
+                else "one large model fits at a time"
+            )
+        for each in leaving:
+            size = render.memory_text(each.bytes)
+            actions.append(
+                f"stop Splash's {each.id} ({size}) on :{self.port}"
+                if each.engine == engines.SPLASH
+                else f"unload {each.id} ({size}) from LM Studio"
+            )
+        reason = " and ".join(reasons)
+        return (
+            f"{reason[:1].upper()}{reason[1:]}: {' and '.join(actions)}, then {then}?"
+        )
+
+    def free(self, leaving):
+        """Take `leaving` out of memory, each from its engine: whether all
+        left. Runs in the background."""
+        for each in leaving:
+            if each.engine == engines.SPLASH:
+                self.busy = f"stopping {each.id} on :{self.port}"
+                stopped, _ = runtime.stop(self.runtime, self.port)
+                if not stopped:
+                    self.say(f"{each.id} on :{self.port} did not stop", ERROR)
+                    return False
+            else:
+                self.busy = f"unloading {each.id} from LM Studio"
+                done, said = self.lmstudio.unload(each.id)
+                if not done:
+                    self.say(f"could not unload {each.id}: {said}", ERROR)
+                    return False
+        if any(each.engine == engines.LMSTUDIO for each in leaving):
+            self.refresh_lmstudio()
+        return True
+
+    def confirm_load(self, key, *, profile=None):
+        """Load `key` in LM Studio, as the LM Studio profile `profile`
+        builds it where named, after the memory rule's question where a
+        large model must leave first. Refused while LM Studio is
+        unavailable, with its reason."""
+        lms = self.lms_state
+        if lms is None or not lms.available:
+            reason = lms.failure if lms else "not read yet"
+            self.say(f"LM Studio is unavailable: {reason}", ERROR)
+            return
+        values = self.config.profiles[profile] if profile else {"model": key}
+        identifier = values.get("identifier") or key
+        if any(each.id == identifier for each in lms.loaded):
+            self.say(f"LM Studio holds {identifier} already", DIM)
+            return
+        try:
+            argv = engines.profile_argv(values)
+        except ValueError as error:
+            self.say(f"{profile or key}: {error}", ERROR)
+            return
+        model = next((each for each in self.library if each.id == key), None)
+        leaving = engines.conflicts(
+            self.engine_states(),
+            engines.LMSTUDIO,
+            model.kind if model else "llm",
+            model.bytes if model else None,
+        )
+
+        def work():
+            if not self.free(leaving):
+                return
+            self.busy = f"loading {identifier} in LM Studio"
+            done, said = self.lmstudio.load(argv)
+            self.refresh_lmstudio()
+            if done:
+                self.say(
+                    f"loaded {identifier} in LM Studio; it answers as {identifier}"
+                )
+            else:
+                self.say(f"{identifier} did not load: {said}", ERROR)
+
+        def load():
+            self.run_in_background(f"loading {identifier}", work)
+
+        if not leaving:
+            load()
+            return
+        self.modal = ConfirmModal(
+            "Load " + identifier,
+            self.question(False, leaving, [], f"load {identifier}"),
+            load,
+            verb="yes, free it and load",
+        )
+
+    def unload(self, loaded):
+        def work():
+            self.busy = f"unloading {loaded.id} from LM Studio"
+            done, said = self.lmstudio.unload(loaded.id)
+            self.refresh_lmstudio()
+            self.say(
+                f"unloaded {loaded.id}" if done else f"could not unload: {said}",
+                ACCENT if done else ERROR,
+            )
+
+        self.run_in_background(f"unloading {loaded.id}", work)
+
+    def confirm_free(self):
+        """`lms unload --all`, after a question where anything is loaded."""
+        lms = self.lms_state
+        if lms is None or not lms.available:
+            reason = lms.failure if lms else "not read yet"
+            self.say(f"LM Studio is unavailable: {reason}", ERROR)
+            return
+        if not lms.loaded:
+            self.say("LM Studio holds nothing", DIM)
+            return
+
+        def work():
+            self.busy = "unloading every model from LM Studio"
+            done, said = self.lmstudio.unload_all()
+            self.refresh_lmstudio()
+            self.say(
+                f"LM Studio freed {render.memory_text(lms.bytes)}"
+                if done
+                else f"could not unload: {said}",
+                ACCENT if done else ERROR,
+            )
+
+        names = ", ".join(each.id for each in lms.loaded)
+        self.modal = ConfirmModal(
+            "Free LM Studio",
+            f"Unload {names} ({render.memory_text(lms.bytes)}) from LM Studio? "
+            "Its server stays up and loads again on request.",
+            lambda: self.run_in_background("freeing LM Studio", work),
+            verb="unload them",
         )
 
     def confirm_stop(self):
@@ -741,7 +1134,13 @@ class Console:
             (
                 name,
                 name,
-                "serving" if self.serving(values) else values.get("--model", ""),
+                (
+                    "loaded"
+                    if settings.engine_of(values) == engines.LMSTUDIO
+                    else "serving"
+                )
+                if self.serving(values)
+                else values.get("--model") or values.get("model", ""),
             )
             for name, values in self.config.profiles.items()
         ]
@@ -877,7 +1276,11 @@ class Console:
             self.edit(each)
 
     def switch_profile(self, step):
-        names = list(self.config.profiles)
+        names = [
+            name
+            for name, values in self.config.profiles.items()
+            if settings.engine_of(values) == engines.SPLASH
+        ]
         if not names:
             return
         if self.changes():
@@ -964,7 +1367,7 @@ class Console:
             self.say(f"not saved: {refused}", ERROR)
             return
         previous = self.config.profiles.get(self.profile)
-        self.config.profiles[self.profile] = form.elided(self.draft)
+        self.config.profiles[self.profile] = settings.stored(self.draft)
         if self.save_config():
             self.load_draft()
             self.say(f"saved {self.profile} to {render.home(self.config.path)}")
@@ -1037,6 +1440,9 @@ class Console:
             )
 
     def edit_profile(self, name):
+        if settings.engine_of(self.config.profiles[name]) == engines.LMSTUDIO:
+            self.edit_lmstudio(name)
+            return
         if name != self.profile and self.changes():
             self.say(f"save (w) or undo (u) the changes to {self.profile} first", ERROR)
             return
@@ -1168,42 +1574,185 @@ class Console:
 
     # Models
 
+    def focused_row(self):
+        rows, _ = self.visible_rows()
+        if not rows:
+            return None
+        self.model_index = min(self.model_index, len(rows) - 1)
+        return rows[self.model_index]
+
     def key_models(self, key):
+        rows, _ = self.visible_rows()
+        row = self.focused_row()
         if key in ("down", "j"):
-            self.model_index = min(max(0, len(self.models) - 1), self.model_index + 1)
+            self.model_index = min(max(0, len(rows) - 1), self.model_index + 1)
         elif key in ("up", "k"):
             self.model_index = max(0, self.model_index - 1)
+        elif key == " ":
+            self.library_open = not self.library_open
+            if row is not None:
+                # The focus stays on its row, wherever the library moved it.
+                rows, _ = self.visible_rows()
+                ids = [(each.engine, each.id) for each in rows]
+                key_of = (row.engine, row.id)
+                self.model_index = ids.index(key_of) if key_of in ids else 0
+        elif key == "s":
+            self.run_in_background(
+                "reading both engines", lambda: self.refresh(inventory_too=True)
+            )
+        elif key == "f":
+            self.confirm_free()
+        elif row is None:
+            return
+        elif key == "enter":
+            self.activate(row)
+        elif key == "u":
+            if row.state == LOADED:
+                self.unload(row.loaded)
+            elif row.state == RESIDENT:
+                self.confirm_stop()
+            else:
+                self.say(f"{row.id} is not in memory", DIM)
+        elif key == "x":
+            if row.engine == engines.SPLASH:
+                self.confirm_stop()
+            else:
+                self.confirm_free()
+        elif key == "e":
+            name = row.tag or self.profile_for(row)
+            if name:
+                self.edit_profile(name)
         elif key == "y":
-            if self.profile is None:
-                self.say("no profile to copy the command line of", ERROR)
+            command = self.row_command(row)
+            if command is None:
+                self.say("no command starts this row", ERROR)
                 return
-            argv, environment = form.command_line(self.draft)
-            text = form.shown(argv, environment)
             self.say(
                 "command line copied"
-                if copy_to_clipboard(text)
+                if copy_to_clipboard(command)
                 else "pbcopy is not available",
                 ACCENT if shutil.which("pbcopy") else ERROR,
             )
-        elif key == "enter" and self.models:
-            entry = self.models[min(self.model_index, len(self.models) - 1)]
-            if entry["options"] is None:
+
+    def activate(self, row):
+        """enter on a row: make its model resident in its engine. A profile
+        starts; an installation gets a profile, then starts; a library
+        model loads as LM Studio's defaults have it."""
+        if row.state in (RESIDENT, LOADED):
+            self.say(
+                f"{row.id} is in memory already; u unloads it, x stops its engine",
+                DIM,
+            )
+            return
+        if row.engine == engines.LMSTUDIO:
+            self.confirm_load(
+                row.model.id if row.model else row.id, profile=row.tag or None
+            )
+            return
+        name = row.tag or self.profile_for(row)
+        if name:
+            self.confirm_start(name)
+
+    def profile_for(self, row):
+        """The profile of a row no profile names, made now: an installed
+        model's serve options, or an LM Studio model's key; its name, or
+        None where none could be made."""
+        if row.engine == engines.LMSTUDIO:
+            key = row.model.id if row.model else row.id
+            base, values = profile_name(key), {"engine": engines.LMSTUDIO, "model": key}
+        else:
+            entry = row.entry
+            if entry is None or entry["options"] is None:
                 self.say("no serve options select this installation", ERROR)
-                return
+                return None
             for name, values in self.config.profiles.items():
                 if all(
                     values.get(flag) == value
                     for flag, value in entry["options"].items()
                 ):
-                    self.edit_profile(name)
-                    return
+                    return name
             seeded = inventory.profiles([entry])
             base = next(iter(seeded))
-            name, number = base, 2
-            while name in self.config.profiles:
-                name, number = f"{base}-{number}", number + 1
-            if self.add_profile(name, seeded[base]) is None:
-                self.edit_profile(name)
+            values = seeded[base]
+        name, number = base, 2
+        while name in self.config.profiles:
+            name, number = f"{base[:29]}-{number}", number + 1
+        return name if self.add_profile(name, values) is None else None
+
+    def row_command(self, row):
+        """The command line that makes the row's model resident: its
+        profile's, else what enter would run."""
+        values = self.config.profiles.get(row.tag) if row.tag else None
+        if row.engine == engines.LMSTUDIO:
+            values = values or {"model": row.model.id if row.model else row.id}
+            try:
+                return shlex.join(["lms", *engines.profile_argv(values)])
+            except ValueError:
+                return None
+        if values is None:
+            values = (row.entry or {}).get("options")
+        if values is None:
+            return None
+        argv, environment = form.command_line(values)
+        return form.shown(argv, environment)
+
+    def edit_lmstudio(self, name):
+        """An LM Studio profile's keys, each edited on its own and saved as
+        it is set."""
+        values = self.config.profiles[name]
+        helps = {
+            "model": "The key `lms ls` lists the model by.",
+            "identifier": "The id it answers to on /v1/models; empty for its key.",
+            "context": "Tokens of context (-c); empty for LM Studio's default.",
+            "ttl": "Seconds idle before LM Studio unloads it; empty for never.",
+            "gpu": "Offload: max, off or a ratio from 0 to 1; empty for LM Studio's choice.",
+        }
+        items = [
+            (key, key, str(values[key]) if key in values else "default")
+            for key in settings.LMSTUDIO_KEYS[1:]
+        ]
+        self.modal = ChoiceModal(
+            f"{name} · LM Studio",
+            items,
+            lambda key: self.edit_lmstudio_key(name, key, helps[key]),
+            help_text="What `lms load` takes. enter edits one; each is saved as it is set.",
+        )
+
+    def edit_lmstudio_key(self, name, key, help_text):
+        values = self.config.profiles[name]
+
+        def commit(text):
+            text = text.strip()
+            changed = dict(values)
+            if not text:
+                if key == "model":
+                    return "an LM Studio profile needs a model"
+                changed.pop(key, None)
+            elif key in ("context", "ttl"):
+                if not text.isdigit():
+                    return f"{key} is a positive integer"
+                changed[key] = int(text)
+            else:
+                changed[key] = text
+            try:
+                settings.check_lmstudio(name, changed)
+            except settings.ConfigError as error:
+                return str(error).removeprefix(f"profile {name!r}: ")
+            self.config.profiles[name] = changed
+            if not self.save_config():
+                self.config.profiles[name] = values
+                return "not saved"
+            self.say(f"saved {name}")
+            self.edit_lmstudio(name)
+            return None
+
+        self.modal = TextModal(
+            f"{name} · {key}",
+            str(values.get(key, "")),
+            commit,
+            help_text=help_text,
+            hint="enter set · esc cancel",
+        )
 
     # -- drawing --------------------------------------------------------------------
 
@@ -1378,11 +1927,13 @@ class Console:
             memory = state.get("memory") or {}
             used, limit = memory.get("used_bytes"), memory.get("limit_bytes")
             memory_spans = (
-                [(render.size_text(used), PLAIN)] if used is not None else [("—", DIM)]
+                [(render.memory_text(used), PLAIN)]
+                if used is not None
+                else [("—", DIM)]
             )
             if used is not None and limit:
                 memory_spans += [
-                    (f" of {render.size_text(limit)}  ", DIM),
+                    (f" of {render.memory_text(limit)}  ", DIM),
                     (render.bar(used / limit, 12), ACCENT),
                 ]
             acceptance = state.get("draft_acceptance")
@@ -1487,7 +2038,35 @@ class Console:
             ),
             ("Ports", ports or [("no other port has a record", DIM)]),
         ]
-        return [("server", server), ("engine", engine), ("runtime", about)]
+        return [
+            ("server", server),
+            ("engine", engine),
+            ("runtime", about),
+            ("models in memory", self.engine_rows(width)),
+        ]
+
+    def engine_rows(self, width):
+        """Each engine's line on the Status screen: the ids its models
+        answer to on its endpoint, what every client's configuration names,
+        and the memory line under them."""
+        rows = []
+        for state in self.engine_states():
+            if not state.available:
+                spans = [("○ ", DIM), (state.failure or "unavailable", DIM)]
+            elif not state.loaded:
+                spans = [("○ ", DIM), ("nothing loaded", DIM)]
+            else:
+                ids = ", ".join(each.id for each in state.loaded)
+                spans = [
+                    ("● ", ACCENT),
+                    (render.clip_middle(ids, max(12, width - 40)), STRONG),
+                    (f"  {render.memory_text(state.bytes)}", DIM),
+                ]
+            if state.endpoint and state.available:
+                spans.append((f"  http://{state.endpoint}/v1", DIM))
+            rows.append((state.title, spans))
+        rows.append(("Memory", self.memory_spans(width)))
+        return rows
 
     def draw_sections(self, frame, y, x, width, sections, bottom):
         for index, (title, rows) in enumerate(sections):
@@ -1504,15 +2083,21 @@ class Console:
         width = frame.width - 2
         if frame.width >= 110:
             half = (frame.width - 3) // 2
-            server, engine, about = self.status_sections(half)
+            server, engine, about, _ = self.status_sections(half)
+            held = ("models in memory", self.engine_rows(width))
             left = self.draw_sections(frame, top, 1, half, [server, about], bottom)
             right = self.draw_sections(
                 frame, top, 2 + half, frame.width - 3 - half, [engine], bottom
             )
-            y = max(left, right)
-        else:
             y = self.draw_sections(
-                frame, top, 1, width, self.status_sections(width), bottom
+                frame, max(left, right) + 1, 1, width, [held], bottom
+            )
+        else:
+            server, engine, about, held = self.status_sections(width)
+            # Both engines' models right under the server: on 80 by 24 the
+            # runtime is what gives way.
+            y = self.draw_sections(
+                frame, top, 1, width, [server, held, engine, about], bottom
             )
         # The log's last lines in the rows the sections leave, 3 at least.
         if bottom - y >= 4:
@@ -1667,7 +2252,8 @@ class Console:
             )
             return
         self.profile_index = min(self.profile_index, len(names) - 1)
-        name_width = min(22, max(len(name) for name in names) + 4)
+        # PROFILE and a space at least, however short the names.
+        name_width = min(22, max(9, *(len(name) + 4 for name in names)))
         small = frame.width < 100
         columns = [("CONTEXT", "--max-context", 9), ("MEMORY", "--max-memory", 8)]
         if not small:
@@ -1702,17 +2288,26 @@ class Console:
                 else (ACCENT_STRONG if name == self.config.last else PLAIN),
                 name_width - 1,
             )
+            lmstudio = settings.engine_of(values) == engines.LMSTUDIO
+            model = values.get("model") if lmstudio else values.get("--model")
             frame.put(
                 y,
                 3 + name_width,
                 render.clip_middle(
-                    values.get("--model", "(no --model)"), model_width - 1
+                    (f"{model}  ·  LM Studio" if lmstudio else model) or "(no --model)",
+                    model_width - 1,
                 ),
-                base if values.get("--model") else (FOCUS if focused else ERROR),
+                base if model else (FOCUS if focused else ERROR),
             )
             column_x = 3 + name_width + model_width + 1
             for _, flag, width in columns:
                 value = values.get(flag)
+                if lmstudio:
+                    value = {
+                        "--max-context": values.get("context")
+                        and render.tokens_text(values["context"]),
+                        "--port": "1234",
+                    }.get(flag)
                 if flag == "--draft-model" and value:
                     value = render.clip_middle(draft_label(value), width)
                 empty = "auto" if flag in ("--max-context", "--max-memory") else "—"
@@ -1724,7 +2319,9 @@ class Console:
                     width,
                 )
                 column_x += width + 1
-            if self.serving(values):
+            if lmstudio and self.serving(values):
+                frame.put(y, column_x, "● loaded", FOCUS if focused else ACCENT)
+            elif self.serving(values):
                 dot, style = phase_dot((self.state or {}).get("phase"))
                 frame.put(
                     y,
@@ -1738,6 +2335,9 @@ class Console:
         frame.rule(y)
         frame.put(y, 2, f" {name} ", ACCENT_STRONG)
         y += 1
+        if settings.engine_of(values) == engines.LMSTUDIO:
+            self.draw_lmstudio_profile(frame, y, bottom, values)
+            return
         shown_flags = ("--model", "--model-dir", "--draft-model")
         for flag in shown_flags:
             if values.get(flag):
@@ -1781,6 +2381,27 @@ class Console:
                 frame.put(y, 3, "✕ " + refused, ERROR)
             else:
                 frame.put(y, 3, "✓ serve takes this command line", DIM)
+
+    def draw_lmstudio_profile(self, frame, y, bottom, values):
+        """The pane under the profiles for an LM Studio one: its keys and
+        the `lms load` it runs."""
+        for key in settings.LMSTUDIO_KEYS:
+            if key in values and y < bottom:
+                frame.put(y, 3, key, DIM)
+                frame.put(y, 17, str(values[key]), PLAIN, frame.width - 19)
+                y += 1
+        argv = shlex.join(["lms", *engines.profile_argv(values)])
+        for line in render.wrap("$ " + argv, frame.width - 6):
+            if y + 1 >= bottom:
+                break
+            frame.put(y + 1, 3, line, PLAIN)
+            y += 1
+        lms = self.lms_state
+        if y + 2 < bottom:
+            if lms is not None and not lms.available:
+                frame.put(y + 2, 3, f"✕ LM Studio is unavailable: {lms.failure}", ERROR)
+            else:
+                frame.put(y + 2, 3, "✓ enter loads it in LM Studio; e edits it", DIM)
 
     def draw_logs(self, frame, top, bottom):
         lines = self.visible_log()
@@ -1872,98 +2493,285 @@ class Console:
             start = found + len(needle)
         frame.put(y, x, text[start:], PLAIN)
 
-    def draw_models(self, frame, top, bottom):
-        width = frame.width - 2
-        lines = []  # (spans, focus)
-        lines.append(
-            (
-                [
-                    ("INSTALLED", ACCENT_STRONG),
-                    (f"  {render.home(self.runtime.models)}", DIM),
-                ],
-                False,
+    def memory_spans(self, width):
+        """The memory line: what both engines hold, as one number against
+        this Mac's memory, each engine's share and the rule's verdict."""
+        states = self.engine_states()
+        total = sum(state.bytes for state in states)
+        machine = self.machine_memory
+        large = [each for state in states for each in state.loaded if each.large]
+        spans = [(render.memory_text(total), STRONG)]
+        if machine:
+            spans += [
+                (f" of {render.memory_text(machine)}  ", DIM),
+                (render.bar(total / machine, 16 if width >= 100 else 10), ACCENT),
+            ]
+        spans.append(("  ", PLAIN))
+        for index, state in enumerate(states):
+            if index:
+                spans.append((" · ", DIM))
+            spans += [
+                (f"{state.title} ", DIM),
+                (render.memory_text(state.bytes), PLAIN),
+            ]
+        if width >= 100:
+            spans.append(("   ", PLAIN))
+            spans.append(
+                ("✓ one large model", DIM)
+                if len(large) <= 1
+                else (f"✕ {len(large)} large models in memory", ERROR)
             )
-        )
-        family_width, size_width = 20, 9
-        draft_width = 34 if width >= 110 else 0
-        model_width = min(56, width - family_width - size_width - draft_width - 14)
-        header = [
-            ("  ", PLAIN),
-            ("MODEL".ljust(model_width), DIM),
-            ("FAMILY".ljust(family_width), DIM),
-            ("SIZE".rjust(size_width), DIM),
+        return spans
+
+    def engine_header(self, state, width):
+        """An engine's line above its rows: endpoint, health, what it
+        holds, the id it answers to."""
+        spans = [(state.title.upper().ljust(11), ACCENT_STRONG)]
+        if state.engine == engines.SPLASH:
+            server = self.state or {}
+            phase = server.get("phase") or "reading"
+            dot, style = phase_dot(phase)
+            spans += [
+                (f"{state.endpoint:<17}", DIM),
+                (f"{dot} {phase}", STRONG if phase == "ready" else style),
+            ]
+            if state.loaded:
+                held = state.loaded[0]
+                limit = (server.get("memory") or {}).get("limit_bytes")
+                spans += [
+                    ("  ", PLAIN),
+                    (render.clip_middle(held.id, max(12, width // 4)), PLAIN),
+                    (f"  ctx {render.tokens_text(held.context)}", DIM),
+                ]
+                if limit and width >= 100:
+                    spans.append((f" · budget {render.memory_text(limit)}", DIM))
+            elif server.get("failure"):
+                spans.append((f"  {server['failure'].get('message', '')}", ERROR))
+            return spans
+        if not state.available:
+            spans += [
+                (f"{state.endpoint or '127.0.0.1:1234':<17}", DIM),
+                ("○ unavailable", DIM),
+                (f"  {state.failure}", DIM),
+            ]
+            return spans
+        count = len(state.loaded)
+        spans += [
+            (f"{state.endpoint:<17}", DIM),
+            ("● up", STRONG),
+            (f" · {count} loaded" if count else " · nothing loaded", DIM),
+            (f" · {len(self.library)} in the library", DIM),
         ]
-        if draft_width:
-            header.append(("  " + "DRAFT".ljust(draft_width - 2), DIM))
-        lines.append((header + [("  STATE", DIM)], False))
-        if not self.models:
-            lines.append(
-                ([("  none: splash serve --model OWNER/REPO installs one", DIM)], False)
+        return spans
+
+    def model_columns(self, width):
+        """The columns both engines' rows share: (title, width, align),
+        the model's the width the others leave."""
+        if width >= 100:
+            fixed = (
+                ("NAME", 10, "<"),
+                ("SIZE", 9, ">"),
+                ("", 2, "<"),
+                ("FORMAT", 7, "<"),
+                ("ARCH", 14, "<"),
+                ("CONTEXT", 7, ">"),
+                ("", 2, "<"),
+                ("STATE", 22, "<"),
             )
-        self.model_index = min(self.model_index, max(0, len(self.models) - 1))
-        served = (
-            (self.state or {}).get("model") if (self.state or {}).get("pid") else None
+        else:
+            fixed = (
+                ("NAME", 8, "<"),
+                ("SIZE", 9, ">"),
+                ("", 2, "<"),
+                ("CONTEXT", 7, ">"),
+                ("", 2, "<"),
+                ("STATE", 13, "<"),
+            )
+        model = max(16, width - 2 - sum(each for _, each, _ in fixed))
+        return [fixed[0], ("MODEL", model, "<"), *fixed[1:]]
+
+    def row_cells(self, row, columns):
+        """A row's cells in `columns`, each (text, style)."""
+        if row.state == RESIDENT:
+            phase = row.phase or "ready"
+            dot, style = phase_dot(phase)
+            state = (
+                (f"{dot} resident", ACCENT)
+                if phase == "ready"
+                else (f"{dot} {phase}", style)
+            )
+        elif row.state == LOADED:
+            words = ["● loaded"]
+            if row.loaded and row.loaded.status and row.loaded.status != "idle":
+                words.append(row.loaded.status)
+            if row.loaded and row.loaded.ttl_seconds:
+                words.append(f"ttl {render.duration_text(row.loaded.ttl_seconds)}")
+            state = (" · ".join(words), ACCENT)
+        else:
+            state = (f"○ {row.state}", DIM)
+        values = {
+            "NAME": (row.tag or "·", PLAIN if row.tag else DIM),
+            "MODEL": (row.id, PLAIN),
+            # In the memory line's unit, so that the rows add up to it.
+            "SIZE": (render.memory_text(row.bytes) if row.bytes else "—", PLAIN),
+            "FORMAT": (
+                "embed" if row.kind == engines.EMBEDDING else (row.format or "—"),
+                DIM,
+            ),
+            "ARCH": ((row.family or "—").lower(), DIM),
+            "CONTEXT": (render.tokens_text(row.context), DIM),
+            "STATE": state,
+            "": ("", PLAIN),
+        }
+        cells = []
+        for title, width, align in columns:
+            text, style = values[title]
+            text = (
+                render.clip_middle(text, width - 1)
+                if title == "MODEL"
+                else render.clip(text, width - (title != "STATE"))
+            )
+            pad = " " * max(0, width - render.cells(text))
+            cells.append((pad + text if align == ">" else text + pad, style))
+        return cells
+
+    def row_detail(self, row, width):
+        """The lines about the focused row: where it lives, what it is,
+        the id it answers to, the command that loads it."""
+        lines = []
+        title = f"{row.tag or row.id} · {engines.TITLES[row.engine]}"
+        lines.append(([(title, ACCENT_STRONG)], False))
+        pairs = []
+        if row.model is not None:
+            model = row.model
+            what = [model.display]
+            if model.params:
+                what.append(model.params)
+            if model.vision:
+                what.append("vision")
+            if model.kind == engines.EMBEDDING:
+                what.append("embedding")
+            what.append(f"up to {render.tokens_text(model.context)} context")
+            pairs.append(("Model", " · ".join(what)))
+            if model.path:
+                pairs.append(("File", model.path))
+        elif row.entry is not None:
+            pairs.append(("Model", f"{row.entry['family']} · {row.entry['format']}"))
+            if row.entry.get("path"):
+                pairs.append(("File", render.home(row.entry["path"])))
+            if row.entry.get("draft"):
+                pairs.append(("Draft", draft_label(row.entry["draft"])))
+        if row.state in (RESIDENT, LOADED):
+            endpoint = (
+                f"127.0.0.1:{self.port}"
+                if row.engine == engines.SPLASH
+                else (self.lms_state.endpoint if self.lms_state else "")
+            )
+            pairs.append(("Answers as", f"{row.id} on http://{endpoint}/v1"))
+        large = engines.is_large(row.kind, row.bytes)
+        pairs.append(
+            (
+                "Memory",
+                "counts as the one large model"
+                if large
+                else "exempt from the one-large-model rule",
+            )
         )
-        for index, entry in enumerate(self.models):
-            resident = entry["resident"] or entry["id"] == served
-            state = ("● serving", ACCENT) if resident else ("", DIM)
+        for label, value in pairs:
             lines.append(
                 (
                     [
                         ("  ", PLAIN),
-                        (
-                            render.clip_middle(entry["id"], model_width - 2).ljust(
-                                model_width
-                            ),
-                            PLAIN,
-                        ),
-                        (
-                            render.clip(entry["family"], family_width - 1).ljust(
-                                family_width
-                            ),
-                            DIM,
-                        ),
-                        (render.size_text(entry["bytes"]).rjust(size_width), PLAIN),
-                        *(
-                            [
-                                (
-                                    "  "
-                                    + render.clip_middle(
-                                        draft_label(entry["draft"]), draft_width - 3
-                                    ).ljust(draft_width - 2),
-                                    DIM,
-                                )
-                            ]
-                            if draft_width
-                            else []
-                        ),
-                        ("  " + state[0], state[1]),
+                        (label.ljust(11), DIM),
+                        (render.clip_middle(value, width - 14), PLAIN),
                     ],
-                    index == self.model_index,
+                    False,
                 )
             )
+        command = self.row_command(row)
+        if command:
+            for line in render.wrap("$ " + command, width - 4):
+                lines.append(([("  ", PLAIN), (line, PLAIN)], False))
+        return lines
+
+    def draw_models(self, frame, top, bottom):
+        width = frame.width - 2
+        rows, hidden = self.visible_rows()
+        self.model_index = min(self.model_index, max(0, len(rows) - 1))
+        columns = self.model_columns(width)
+        lines = []  # (spans, focus)
+        lines.append(
+            ([("MEMORY".ljust(11), ACCENT_STRONG), *self.memory_spans(width)], False)
+        )
+        lines.append(([], False))
+        header = [("  ", PLAIN)]
+        for title, each, align in columns:
+            header.append(
+                (title.rjust(each) if align == ">" else title.ljust(each), DIM)
+            )
+        lines.append((header, False))
+        splash, lms = self.engine_states()
+        index = 0
+        for state in (splash, lms):
+            lines.append((self.engine_header(state, width), False))
+            group = [row for row in rows if row.engine == state.engine]
+            for row in group:
+                lines.append(
+                    (
+                        [("  ", PLAIN), *self.row_cells(row, columns)],
+                        index == self.model_index,
+                    )
+                )
+                index += 1
+            if state.engine == engines.SPLASH and not group:
+                lines.append(
+                    (
+                        [("  none: splash serve --model OWNER/REPO installs one", DIM)],
+                        False,
+                    )
+                )
+            if state.engine == engines.LMSTUDIO:
+                if hidden:
+                    lines.append(
+                        (
+                            [
+                                ("  … ", DIM),
+                                (f"{hidden} more in the library", PLAIN),
+                                (" (space shows them)", DIM),
+                            ],
+                            False,
+                        )
+                    )
+                elif self.library_open and len(self.library) > LIBRARY_PREVIEW:
+                    lines.append(([("  space hides the library", DIM)], False))
+        row = rows[self.model_index] if rows else None
+        if row is not None:
+            lines.append(([], False))
+            lines.extend(self.row_detail(row, width))
         lines.append(([], False))
         lines.append(
             (
                 [
                     ("DRAFTS", ACCENT_STRONG),
-                    (f"  in {render.home(inventory.hub_cache())}", DIM),
+                    (f"  DFlash2, in {render.home(inventory.hub_cache())}", DIM),
                 ],
                 False,
             )
         )
+        model_width = columns[1][1]
         for draft in self.drafts or []:
             lines.append(
                 (
                     [
                         ("  ", PLAIN),
+                        (" " * columns[0][1], PLAIN),
                         (
-                            render.clip_middle(
-                                draft["repo"], model_width + family_width - 1
-                            ).ljust(model_width + family_width),
+                            render.clip_middle(draft["repo"], model_width - 1).ljust(
+                                model_width
+                            ),
                             PLAIN,
                         ),
-                        (render.size_text(draft["bytes"]).rjust(size_width), PLAIN),
+                        (render.memory_text(draft["bytes"]).rjust(9), PLAIN),
                     ],
                     False,
                 )
@@ -1975,17 +2783,17 @@ class Console:
         about = [
             ("Runtime", f"{self.runtime.kind} · {self.runtime.version}"),
             ("Release", render.home(self.runtime.root)),
-            ("Python", render.home(self.runtime.python)),
+            ("Models", render.home(self.runtime.models)),
+            (
+                "LM Studio",
+                render.home(self.lmstudio.binary or engines.LMS)
+                + (f" · {lms.version}" if lms.version else ""),
+            ),
             (
                 "Console",
                 f"Python {sys.version.split()[0]} · {render.home(sys.executable)}",
             ),
-            ("Records", render.home(self.runtime.records)),
             ("Settings", render.home(self.config.path)),
-            (
-                "Logs",
-                f"{render.home(self.config.logs['server'])} · install.log beside it",
-            ),
             ("Checkout", render.home(paths.ROOT)),
         ]
         for label, value in about:
@@ -1993,30 +2801,12 @@ class Console:
                 (
                     [
                         ("  ", PLAIN),
-                        (label.ljust(10), DIM),
-                        (render.clip_middle(value, width - 13), PLAIN),
+                        (label.ljust(11), DIM),
+                        (render.clip_middle(value, width - 14), PLAIN),
                     ],
                     False,
                 )
             )
-        lines.append(([], False))
-        name = self.profile or "(no profile)"
-        lines.append(
-            (
-                [
-                    ("COMMAND", ACCENT_STRONG),
-                    (f"  of profile {name}, as it stands in 2 Options", DIM),
-                ],
-                False,
-            )
-        )
-        argv, environment = form.command_line(self.draft)
-        for line in render.wrap(form.shown(argv, environment), width - 4):
-            lines.append(([("  ", PLAIN), (line, PLAIN)], False))
-        lines.append(([("  runs as", DIM)], False))
-        runs = " ".join([*self.runtime.command, "serve"])
-        for line in render.wrap(runs + " …", width - 4):
-            lines.append(([("  ", PLAIN), (line, DIM)], False))
         height = bottom - top
         focus_line = next((index for index, (_, focus) in enumerate(lines) if focus), 0)
         if focus_line < self.models_scroll:

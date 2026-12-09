@@ -251,6 +251,12 @@ class SplashStateTests(unittest.TestCase):
             ("local/qwen4-35b-a3b", 18820939776, 131072),
         )
         self.assertTrue(held.large)
+        # Its weights weigh it where it is installed: /status counts the
+        # allocations alone (1.97 GB beside a 26.7 GB model, live).
+        state["memory"]["used_bytes"] = 1969930240
+        installed = [{"id": "local/qwen4-35b-a3b", "bytes": 26_736_000_000}]
+        (held,) = engines.splash_state(state, installed, 8000).loaded
+        self.assertEqual(held.bytes, 26_736_000_000)
 
     def test_a_stopped_server_holds_none(self):
         engine = engines.splash_state({"phase": "stopped", "model": None}, [], 8000)

@@ -8,10 +8,13 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
 
 from install import models as model_artifacts
 from install.tui import cli, inventory, runtime
 from install.tui import config as settings
+
+from .tui_fake_lms import FakeLMS, missing
 
 STUB = Path(__file__).with_name("tui_stub_engine.py")
 
@@ -113,7 +116,8 @@ class StubRuntimeTests(unittest.TestCase):
         }
         config.last = "stub"
         settings.save(config)
-        self.context = cli.Context(self.runtime, config)
+        self.lms = FakeLMS()
+        self.context = cli.Context(self.runtime, config, lmstudio=self.lms.adapter())
         self.addCleanup(self.stop_quietly)
 
     def stop_quietly(self):
@@ -248,8 +252,16 @@ class StubRuntimeTests(unittest.TestCase):
             status, out, _ = self.run_command("models", "--json")
         self.assertEqual(status, 0)
         listed = json.loads(out)
-        self.assertEqual(len(listed), 1)
+        # The installation, then LM Studio's library (fixtures/lms-ls.json).
+        self.assertEqual(len(listed), 10)
         self.assertEqual(tuple(listed[0]), cli.MODEL_KEYS)
+        self.assertEqual(listed[0]["engine"], "splash")
+        self.assertEqual({row["engine"] for row in listed[1:]}, {"lmstudio"})
+        embed = next(
+            row for row in listed if row["id"].endswith("nomic-embed-text-v1.5")
+        )
+        self.assertEqual(embed["kind"], "embedding")
+        self.assertEqual(embed["bytes"], 84106624)
         self.assertEqual(listed[0]["id"], "local/qwen3.8-27b")
         self.assertEqual(listed[0]["family"], "Qwen3.8-27B")
         self.assertEqual(listed[0]["path"], str(target))
@@ -271,6 +283,84 @@ class StubRuntimeTests(unittest.TestCase):
                 }
             },
         )
+
+    def test_status_names_both_engines(self):
+        self.lms.ps = "lms-ps-large.json"
+        status, state = self.status_json()
+        self.assertEqual(
+            [each["engine"] for each in state["engines"]], ["splash", "lmstudio"]
+        )
+        lms = state["engines"][1]
+        self.assertEqual(lms["endpoint"], "127.0.0.1:1234")
+        self.assertEqual(
+            [each["id"] for each in lms["loaded"]], ["chat", "splash-fixture-embed"]
+        )
+        status, out, _ = self.run_command("status")
+        self.assertIn(
+            "lm studio ● chat, splash-fixture-embed on http://127.0.0.1:1234/v1", out
+        )
+        self.assertIn("splash    ○ nothing loaded", out)
+
+    def test_a_start_beside_a_large_lm_studio_model(self):
+        # In a script: refused, naming the command that frees it.
+        self.lms.ps = "lms-ps-large.json"
+        with mock.patch("sys.stdin", io.StringIO()):
+            status, _, err = self.run_command("start")
+        self.assertEqual(status, 1)
+        self.assertIn("one large model fits in memory at a time", err)
+        self.assertIn("lms unload chat first", err)
+        self.assertIsNone(runtime.holder(self.runtime, self.port))
+        self.assertEqual(self.lms.actions(), [])
+        # On a terminal: asked, then freed and started.
+        with mock.patch("sys.stdin", Terminal("y\n")):
+            status, out, _ = self.run_command("start")
+        self.assertEqual(status, 0, out)
+        self.assertIn("Freed chat.", out)
+        self.assertEqual(self.lms.actions(), [["unload", "chat"]])
+
+    def test_an_lm_studio_profile_loads_with_lms(self):
+        self.context.config.profiles["chat"] = {
+            "engine": "lmstudio",
+            "model": "qwen3.8-27b-abliterated",
+            "identifier": "chat",
+            "context": 32768,
+        }
+        status, out, _ = self.run_command("start", "chat")
+        self.assertEqual(status, 0)
+        self.assertIn("Ready · chat on http://127.0.0.1:1234/v1", out)
+        self.assertEqual(
+            self.lms.actions(),
+            [
+                [
+                    "load",
+                    "qwen3.8-27b-abliterated",
+                    "--identifier",
+                    "chat",
+                    "-c",
+                    "32768",
+                    "-y",
+                ]
+            ],
+        )
+
+    def test_an_lm_studio_profile_is_refused_while_lms_is_unavailable(self):
+        self.context.config.profiles["chat"] = {"engine": "lmstudio", "model": "m"}
+        self.lms.up = False
+        status, _, err = self.run_command("start", "chat")
+        self.assertEqual(status, 1)
+        self.assertIn("LM Studio is unavailable: server down: lms server start", err)
+        self.context.lmstudio = missing()
+        status, _, err = self.run_command("start", "chat")
+        self.assertEqual(status, 1)
+        self.assertIn("lms not found", err)
+        self.assertEqual(self.lms.actions(), [])
+
+
+class Terminal(io.StringIO):
+    """Standard input that is a terminal, its answers typed already."""
+
+    def isatty(self):
+        return True
 
 
 class LogCommandTests(unittest.TestCase):

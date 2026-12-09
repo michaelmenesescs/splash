@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 from .. import launcher
 from . import config as settings
-from . import form, inventory, logs, render, runtime
+from . import engines, form, inventory, logs, render, runtime
 
 # The lines `splash logs` prints unless -n says otherwise, as tail does.
 DEFAULT_LINES = 10
@@ -53,8 +53,19 @@ STATUS_KEYS = (
     "warmup",
     "failure",
     "runtime",
+    "engines",
 )
-MODEL_KEYS = ("id", "family", "format", "path", "bytes", "draft", "resident")
+MODEL_KEYS = (
+    "id",
+    "family",
+    "format",
+    "path",
+    "bytes",
+    "draft",
+    "resident",
+    "engine",
+    "kind",
+)
 
 
 def error(message):
@@ -72,6 +83,13 @@ class Context:
     runtime: runtime.Runtime
     config: settings.Config
     config_error: str | None = None
+    # LM Studio; None makes the one `lms` on this Mac drives, at first use.
+    lmstudio: engines.LMStudio | None = None
+
+    def lms(self):
+        if self.lmstudio is None:
+            self.lmstudio = engines.LMStudio()
+        return self.lmstudio
 
 
 def context(runtime_name=None, path=settings.PATH, *, seed=True):
@@ -175,10 +193,51 @@ def _tabs():
     return TABS
 
 
+def engine_json(state):
+    """An engine's state as `status --json` gives it, under "engines"."""
+    return {
+        "engine": state.engine,
+        "available": state.available,
+        "endpoint": state.endpoint,
+        "failure": state.failure,
+        "bytes": state.bytes,
+        "loaded": [
+            {
+                "id": each.id,
+                "model": each.model,
+                "kind": each.kind,
+                "bytes": each.bytes,
+                "context": each.context,
+            }
+            for each in state.loaded
+        ],
+    }
+
+
+def engine_states(ctx, port, state=None):
+    """Both engines: Splash on `port`, LM Studio."""
+    state = state or runtime.state(ctx.runtime, port)
+    installed = inventory.installed(ctx.runtime.models)
+    return [engines.splash_state(state, installed, port), ctx.lms().probe()]
+
+
+def engine_line(state):
+    """An engine's line under `splash status`."""
+    if not state.available:
+        return f"○ {state.failure}"
+    url = f" on http://{state.endpoint}/v1"
+    if not state.loaded:
+        return f"○ nothing loaded{url}"
+    ids = ", ".join(each.id for each in state.loaded)
+    return f"● {ids}{url} · {render.memory_text(state.bytes)}"
+
+
 def status(args, ctx):
     port = args.port or ctx.config.port
     state = runtime.state(ctx.runtime, port)
+    states = engine_states(ctx, port, state)
     if args.json:
+        state = {**state, "engines": [engine_json(each) for each in states]}
         print(json.dumps({key: state[key] for key in STATUS_KEYS}, indent=2))
         return 0
     dot = {"ready": "●", "failed": "✕", "stopped": "○"}.get(state["phase"], "◐")
@@ -233,29 +292,66 @@ def status(args, ctx):
             )
         )
     rows.append(("runtime", f"{ctx.runtime.kind} {ctx.runtime.version}"))
+    for each in states:
+        rows.append((each.title.lower(), engine_line(each)))
     for label, value in rows:
         print(f"  {label:<9} {value}")
     return 0 if state["phase"] == "ready" else 1
 
 
-def models(args, ctx):
-    entries = inventory.installed(ctx.runtime.models)
-    if args.json:
-        print(
-            json.dumps(
-                [{key: entry[key] for key in MODEL_KEYS} for entry in entries], indent=2
-            )
+def model_rows(ctx):
+    """Every model of both engines, as `models --json` gives them: Splash's
+    installations, then LM Studio's library, resident where its engine
+    holds it."""
+    rows = [
+        {
+            **{key: entry[key] for key in MODEL_KEYS[:7]},
+            "engine": "splash",
+            "kind": "llm",
+        }
+        for entry in inventory.installed(ctx.runtime.models)
+    ]
+    lms = ctx.lms()
+    held = {each.model for each in lms.probe().loaded}
+    for model in lms.library():
+        rows.append(
+            {
+                "id": model.id,
+                "family": model.family,
+                "format": model.format,
+                "path": model.path,
+                "bytes": model.bytes,
+                "draft": None,
+                "resident": model.id in held,
+                "engine": engines.LMSTUDIO,
+                "kind": model.kind,
+            }
         )
+    return rows
+
+
+def models(args, ctx):
+    rows = model_rows(ctx)
+    if args.json:
+        print(json.dumps(rows, indent=2))
         return 0
-    if not entries:
-        print(f"No models installed in {ctx.runtime.models}.")
+    if not rows:
+        print(f"No models installed in {ctx.runtime.models}, and no LM Studio.")
         return 0
-    width = max(len(entry["id"]) for entry in entries)
-    family = max(len(entry["family"]) for entry in entries)
-    for entry in entries:
-        resident = "serving" if entry["resident"] else ""
+    width = max(len(row["id"]) for row in rows)
+    family = max(len(row["family"] or "—") for row in rows)
+    engine = None
+    for row in rows:
+        if row["engine"] != engine:
+            engine = row["engine"]
+            print(engines.TITLES[engine].upper())
+        resident = ""
+        if row["resident"]:
+            resident = "resident" if engine == engines.SPLASH else "loaded"
+        kind = "embed" if row["kind"] == engines.EMBEDDING else ""
         print(
-            f"{entry['id']:<{width}}  {entry['family']:<{family}}  {render.size_text(entry['bytes']):>9}  {resident}".rstrip()
+            f"  {row['id']:<{width}}  {row['family'] or '—':<{family}}  "
+            f"{render.memory_text(row['bytes']):>8}  {kind:<5}  {resident}".rstrip()
         )
     return 0
 
@@ -306,6 +402,8 @@ def start(args, rest, ctx):
             known = ", ".join(ctx.config.profiles) or "none"
             error(f"no profile {name} (profiles: {known})")
             return 2
+        if settings.engine_of(values) == engines.LMSTUDIO:
+            return start_lmstudio(name, values, args, ctx)
         argv, environment = form.command_line(
             {flag: value for flag, value in values.items() if flag != "--port"}
         )
@@ -333,11 +431,20 @@ def start(args, rest, ctx):
             f"splash stop --port {port} first, or start on another --port"
         )
         return 1
-    model = next(
-        (item.partition("=")[2] for item in argv if item.startswith("--model=")), None
+    installed = inventory.installed(ctx.runtime.models)
+    entry = next((each for each in installed if each["id"] == model_of(argv)), None)
+    states = [
+        engines.splash_state(
+            runtime.state(ctx.runtime, ctx.config.port), installed, ctx.config.port
+        ),
+        ctx.lms().probe(),
+    ]
+    leaving = engines.conflicts(
+        states, engines.SPLASH, "llm", (entry or {}).get("bytes")
     )
-    if model is None and "--model" in argv:
-        model = argv[argv.index("--model") + 1]
+    if not make_room(leaving, f"start {name or model_of(argv)}", ctx):
+        return 1
+    model = model_of(argv)
     log_path = ctx.config.logs["server"]
     child, offset = runtime.launch(
         ctx.runtime, argv, environment, log_path, model=model, profile=name
@@ -376,6 +483,101 @@ def start(args, rest, ctx):
     return 1
 
 
+def model_of(argv):
+    model = next(
+        (item.partition("=")[2] for item in argv if item.startswith("--model=")), None
+    )
+    if model is None and "--model" in argv[:-1]:
+        model = argv[argv.index("--model") + 1]
+    return model
+
+
+def make_room(leaving, then, ctx):
+    """The memory rule from a shell: where large models must leave for
+    `then`, ask on a terminal, [y/N], and take them out; refuse in a
+    script, naming the command that frees each. Whether `then` may go
+    on."""
+    if not leaving:
+        return True
+    words = ", ".join(
+        f"{each.id} ({render.memory_text(each.bytes)}) in {engines.TITLES[each.engine]}"
+        for each in leaving
+    )
+    if not sys.stdin.isatty():
+        commands = " and ".join(
+            f"lms unload {each.id}"
+            if each.engine == engines.LMSTUDIO
+            else "splash stop"
+            for each in leaving
+        )
+        error(
+            f"one large model fits in memory at a time, and {words} holds it: "
+            f"{commands} first"
+        )
+        return False
+    try:
+        answer = input(
+            f"One large model fits in memory at a time: free {words}, then {then}? [y/N] "
+        )
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Nothing changed.")
+        return False
+    for each in leaving:
+        if each.engine == engines.LMSTUDIO:
+            done, said = ctx.lms().unload(each.id)
+        else:
+            done, _ = runtime.stop(ctx.runtime, ctx.config.port)
+            said = f"the server on :{ctx.config.port} still holds its lock"
+        if not done:
+            error(f"could not free {each.id}: {said}")
+            return False
+        print(f"Freed {each.id}.")
+    return True
+
+
+def start_lmstudio(name, values, args, ctx):
+    """`splash start` of an LM Studio profile: lms load, after the memory
+    rule. 0 loaded, 1 refused or failed."""
+    lms = ctx.lms()
+    state = lms.probe()
+    if not state.available:
+        error(f"LM Studio is unavailable: {state.failure}")
+        return 1
+    identifier = values.get("identifier") or values["model"]
+    if any(each.id == identifier for each in state.loaded):
+        print(f"LM Studio holds {identifier} already · http://{state.endpoint}/v1")
+        return 0
+    model = next((each for each in lms.library() if each.id == values["model"]), None)
+    states = [
+        engines.splash_state(
+            runtime.state(ctx.runtime, ctx.config.port),
+            inventory.installed(ctx.runtime.models),
+            ctx.config.port,
+        ),
+        state,
+    ]
+    leaving = engines.conflicts(
+        states,
+        engines.LMSTUDIO,
+        model.kind if model else "llm",
+        model.bytes if model else None,
+    )
+    if not make_room(leaving, f"load {identifier}", ctx):
+        return 1
+    print(f"Loading {values['model']} in LM Studio as {identifier}…", flush=True)
+    done, said = lms.load(engines.profile_argv(values))
+    if not done:
+        error(f"{identifier} did not load: {said}")
+        return 1
+    if ctx.config.last != name and not ctx.config_error:
+        ctx.config.last = name
+        settings.save(ctx.config)
+    print(f"Ready · {identifier} on http://{state.endpoint}/v1")
+    return 0
+
+
 def stop(args, ctx):
     port = args.port or ctx.config.port
     stopped, owner = runtime.stop(ctx.runtime, port)
@@ -397,7 +599,11 @@ def tui(args, ctx):
     from . import app
 
     console = app.Console(
-        ctx.runtime, ctx.config, port=args.port, config_error=ctx.config_error
+        ctx.runtime,
+        ctx.config,
+        port=args.port,
+        config_error=ctx.config_error,
+        lmstudio=ctx.lmstudio,
     )
     if not args.dump:
         if not sys.stdin.isatty() or not sys.stdout.isatty():

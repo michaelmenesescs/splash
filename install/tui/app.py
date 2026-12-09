@@ -800,10 +800,15 @@ class Console:
         return rows
 
     def _lms_row(self, tag, key, state, model, loaded):
+        # The model column names the model by its key; the name column a
+        # profile, else the identifier it was loaded under where that is
+        # not its key.
+        if not tag and loaded is not None and loaded.id != key:
+            tag = loaded.id
         return Row(
             engines.LMSTUDIO,
             tag,
-            loaded.id if loaded else key,
+            key,
             state,
             bytes=(model.bytes if model else None)
             or (loaded.bytes if loaded else None),
@@ -2667,7 +2672,8 @@ class Console:
                 if row.engine == engines.SPLASH
                 else (self.lms_state.endpoint if self.lms_state else "")
             )
-            pairs.append(("Answers as", f"{row.id} on http://{endpoint}/v1"))
+            answers = row.loaded.id if row.loaded else row.id
+            pairs.append(("Answers as", f"{answers} on http://{endpoint}/v1"))
         large = engines.is_large(row.kind, row.bytes)
         pairs.append(
             (

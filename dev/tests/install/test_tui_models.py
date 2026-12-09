@@ -102,12 +102,13 @@ class ModelsScreenTests(unittest.TestCase):
                 self.assertIn("SPLASH", text)
                 self.assertIn("LM STUDIO  127.0.0.1:1234", text)
                 self.assertIn("● up · 1 loaded · 9 in the library", text)
+                # Each row by what of it survives a narrow model column.
                 rows = {
-                    name: next(line for line in lines if f" {name} " in line)
-                    for name in (
-                        "local/a",
-                        "splash-fixture-embed",
-                        "qwen3.8-27b-abliterated",
+                    name: next(line for line in lines if f" {part}" in line)
+                    for name, part in (
+                        ("local/a", "local/a "),
+                        ("text-embedding-nomic-embed-text-v1.5", "text-embedding-"),
+                        ("qwen3.8-27b-abliterated", "qwen3.8-27b-abliterated "),
                     )
                 }
                 # SIZE ends in one column, the state starts in one, whatever
@@ -115,7 +116,10 @@ class ModelsScreenTests(unittest.TestCase):
                 header = next(line for line in lines if " SIZE " in line)
                 end = header.index("SIZE") + 4
                 state = header.index("STATE")
-                self.assertEqual(rows["splash-fixture-embed"][end - 6 : end], "0.1 GB")
+                self.assertEqual(
+                    rows["text-embedding-nomic-embed-text-v1.5"][end - 6 : end],
+                    "0.1 GB",
+                )
                 for name, line in rows.items():
                     self.assertIn(line[state], "●○", (name, line))
                 self.assertEqual(
@@ -123,7 +127,9 @@ class ModelsScreenTests(unittest.TestCase):
                 )
                 self.assertEqual(rows["local/a"][state:].strip(), "○ profile")
                 self.assertTrue(
-                    rows["splash-fixture-embed"][state:].startswith("● loaded")
+                    rows["text-embedding-nomic-embed-text-v1.5"][state:].startswith(
+                        "● loaded"
+                    )
                 )
                 self.assertEqual(
                     rows["qwen3.8-27b-abliterated"][state:].strip(), "○ profile"
@@ -270,7 +276,7 @@ class ModelsScreenTests(unittest.TestCase):
     def test_unload_and_free(self):
         lms = FakeLMS(ps="lms-ps-large.json")
         console = self.console(lms)
-        self.focus(console, "chat")
+        self.focus(console, "qwen3.8-27b-abliterated")
         console.key("u")
         self.settle(console)
         console.key("f")

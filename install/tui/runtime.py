@@ -82,6 +82,28 @@ def _release_version(root):
         return "unknown"
 
 
+def _source_version(root):
+    """The version a source checkout names itself by: its release.json when
+    this tree is a staged release, else the tag it was built from, as git
+    describes it, else the plain words. A checkout is not a release, and
+    the console's header has room for the number, not for saying so."""
+    try:
+        return str(json.loads((root / "release.json").read_text())["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        described = subprocess.run(
+            ["git", "-C", str(root), "describe", "--tags", "--always"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "source checkout"
+    return described or "source checkout"
+
+
 def source():
     """This program's own tree."""
     if paths.PACKAGED:
@@ -93,7 +115,7 @@ def source():
         command=(str(script),),
         records=paths.RUNTIME,
         models=paths.MODELS,
-        version="source checkout",
+        version=_source_version(paths.ROOT),
         python=sys.executable,
     )
 

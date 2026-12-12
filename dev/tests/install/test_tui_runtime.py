@@ -2,7 +2,9 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -361,6 +363,67 @@ class Terminal(io.StringIO):
 
     def isatty(self):
         return True
+
+
+class SourceVersionTests(unittest.TestCase):
+    """The version a source runtime names itself by, as the console's
+    header and the status command show it: a staged release's
+    release.json, else the tag the checkout was built from, else the
+    plain words."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def git(self, *args):
+        subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            check=True,
+            capture_output=True,
+            env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+
+    def test_release_json_is_the_version(self):
+        (self.root / "release.json").write_text(
+            json.dumps({"version": "1.8.0-m1"}) + "\n"
+        )
+        self.assertEqual(runtime._source_version(self.root), "1.8.0-m1")
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_the_tag_it_was_built_from(self):
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Test")
+        (self.root / "file").write_text("x\n")
+        self.git("add", "file")
+        self.git("commit", "-qm", "one")
+        self.git("tag", "9.9.9-test")
+        self.assertEqual(runtime._source_version(self.root), "9.9.9-test")
+        (self.root / "file").write_text("y\n")
+        self.git("add", "file")
+        self.git("commit", "-qm", "two")
+        described = runtime._source_version(self.root)
+        self.assertTrue(described.startswith("9.9.9-test-1-g"), described)
+
+    def test_no_release_and_no_repository_is_the_plain_words(self):
+        self.assertEqual(runtime._source_version(self.root), "source checkout")
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_source_runtime_carries_it(self):
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Test")
+        (self.root / "file").write_text("x\n")
+        self.git("add", "file")
+        self.git("commit", "-qm", "one")
+        self.git("tag", "9.9.9-test")
+        with mock.patch.object(runtime.paths, "ROOT", self.root), mock.patch.object(
+            runtime.paths, "PACKAGED", False
+        ):
+            chosen = runtime.source()
+        self.assertEqual(chosen.kind, "source")
+        self.assertEqual(chosen.version, "9.9.9-test")
 
 
 class LogCommandTests(unittest.TestCase):

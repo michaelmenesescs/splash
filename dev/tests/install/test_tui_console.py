@@ -86,6 +86,25 @@ class ConsoleTests(unittest.TestCase):
                     self.assertIn(f"{TABS_NUMBER[name]} {title}", lines[1])
                     self.assertIn("? keys", lines[-1])
 
+    def test_the_header_names_the_runtime_and_its_version(self):
+        # The version the header shows is the runtime's own: a source
+        # checkout's tag, a release's release.json, never a placeholder
+        # repeated beside the kind that says it ("source · source
+        # checkout" was the header before the version came from the tree).
+        lines = self.screen().splitlines()
+        self.assertIn("◆ Splash 9.9.9 · installed runtime", lines[0])
+        self.console.runtime = runtime.Runtime(
+            kind="source",
+            root=self.root,
+            command=(sys.executable, "-c", "pass"),
+            records=self.root / "records",
+            models=self.root / "models",
+            version="1.8.0-m1-63-ga00e2d2e",
+            python=sys.executable,
+        )
+        lines = self.screen().splitlines()
+        self.assertIn("◆ Splash 1.8.0-m1-63-ga00e2d2e · source runtime", lines[0])
+
     def test_a_terminal_too_small_is_said(self):
         text = self.screen(50, 10)
         self.assertIn("needs 60x16", text)
@@ -133,9 +152,13 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn("--no-webui", self.console.draft)
 
     def test_a_choice_cycles_through_its_default(self):
+        # --kv-format's choices since 1.8: the int8 default (kept out of the
+        # profile), then bf16, then the 4-bit nvfp4, then the default again.
         self.focus("--kv-format")
         self.keys(" ")
         self.assertEqual(self.console.draft["--kv-format"], "bf16")
+        self.keys(" ")
+        self.assertEqual(self.console.draft["--kv-format"], "nvfp4")
         self.keys(" ")
         self.assertNotIn("--kv-format", self.console.draft)
 

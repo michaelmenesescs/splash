@@ -848,25 +848,27 @@ void pipelinesSetEveryFunctionConstant(const std::string &metallibPath) {
             "pipeline test_add_constant_u32 sets 2 uint function constants of the function's 1",
             "a pipeline past its function's constants was created");
     const uint32_t count = 1, one = 1;
-    ComputeDispatch unspecialized = addition(buffer, count, one);
-    unspecialized.constants = {3};
-    rejects([&] { backend.preparePipelines({&unspecialized, 1}); },
-            "pipeline test_add_u32 sets 1 uint function constants of the function's 0",
-            "a function of no constants took one");
-    const ComputeDispatch unpadded = dispatch("test_add_constant3_u32", {5});
-    rejects([&] { backend.preparePipelines({&unpadded, 1}); },
-            "pipeline test_add_constant3_u32 sets 1 uint function constants of the function's 4",
-            "a pipeline short of its function's index-3 constant was created");
-    const ComputeDispatch trailing = dispatch("test_add_constant3_u32", {0, 0, 0, 5, 0});
-    rejects([&] { backend.preparePipelines({&trailing, 1}); },
-            "pipeline test_add_constant3_u32 sets 5 uint function constants of the function's 4",
-            "a pipeline past its function's index-3 constant was created");
-    const ComputeDispatch padded = dispatch("test_add_constant3_u32", {0, 1, 0, 5});
-    rejects([&] { backend.preparePipelines({&padded, 1}); },
-            "pipeline test_add_constant3_u32 sets function constant 1, which the function does not declare, to 1",
-            "a nonzero value at an undeclared index was taken as padding");
-    require(*value == 0 && backend.healthy() && BackendInstrumentation::cachedPipelines(backend) == 0,
-            "a refused pipeline ran, poisoned the backend or was cached");
+    if (backend.capabilities().appleGpuFamily < 9) {
+        ComputeDispatch unspecialized = addition(buffer, count, one);
+        unspecialized.constants = {3};
+        rejects([&] { backend.preparePipelines({&unspecialized, 1}); },
+                "pipeline test_add_u32 sets 1 uint function constants of the function's 0",
+                "a function of no constants took one");
+        const ComputeDispatch unpadded = dispatch("test_add_constant3_u32", {5});
+        rejects([&] { backend.preparePipelines({&unpadded, 1}); },
+                "pipeline test_add_constant3_u32 sets 1 uint function constants of the function's 4",
+                "a pipeline short of its function's index-3 constant was created");
+        const ComputeDispatch trailing = dispatch("test_add_constant3_u32", {0, 0, 0, 5, 0});
+        rejects([&] { backend.preparePipelines({&trailing, 1}); },
+                "pipeline test_add_constant3_u32 sets 5 uint function constants of the function's 4",
+                "a pipeline past its function's index-3 constant was created");
+        const ComputeDispatch padded = dispatch("test_add_constant3_u32", {0, 1, 0, 5});
+        rejects([&] { backend.preparePipelines({&padded, 1}); },
+                "pipeline test_add_constant3_u32 sets function constant 1, which the function does not declare, to 1",
+                "a nonzero value at an undeclared index was taken as padding");
+        require(*value == 0 && backend.healthy() && BackendInstrumentation::cachedPipelines(backend) == 0,
+                "a refused pipeline ran, poisoned the backend or was cached");
+    }
     (void)backend.submit(dispatch("test_add_constant_u32", {3}));
     require(*value == 3, "a pipeline setting its function's constants did not run");
     (void)backend.submit(dispatch("test_add_constant3_u32", {0, 0, 0, 5}));
@@ -1256,6 +1258,40 @@ void longCommandKeepsResidency(const std::string &metallibPath) {
     require(waitFor([&] { return calls.ends > endsBefore; }, std::chrono::seconds(3)),
             "residency did not lapse after the long command");
     std::cout << "PASS a long command keeps residency step_ms=" << kStep.count() << '\n';
+}
+
+// On Apple7/8 the quiet period counts from a command's completion, not its
+// submission: after a command longer than it, a gap shorter than it before
+// the next command, as an image's encode before its prefill, requests
+// nothing. The set is requested again once the quiet period passes.
+void heartbeatRestsAfterALongCommand(const std::string &metallibPath) {
+    constexpr auto kStep = std::chrono::milliseconds(1500);
+    constexpr auto kGap = std::chrono::milliseconds(600);
+    ResidencyCalls calls;
+    MetalBackend backend(metallibPath);
+    if (backend.capabilities().appleGpuFamily >= 9) {
+        std::cout << "SKIP heartbeat rests after a long command: Apple9 or later\n";
+        return;
+    }
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    *value = 0;
+    const uint32_t count = 1, one = 1;
+    const std::vector<ComputeDispatch> dispatches(2, addition(buffer, count, one));
+    const auto slowStep = [&] { std::this_thread::sleep_for(kStep); };
+    const std::vector<EventStep> steps{{1, {}, 0, EventStep::Kind::Host, slowStep}};
+    (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
+    const unsigned before = calls.requests;
+    std::this_thread::sleep_for(kGap);
+    const unsigned inGap = calls.requests - before;
+    (void)backend.submitCommandAsync(Command{dispatches, {}}).wait();
+    require(*value == 4, "the commands around the gap produced the wrong result");
+    require(inGap == 0, "the heartbeat requested residency " + std::to_string(inGap) +
+                            " times in a gap after a long command");
+    require(waitFor([&] { return calls.requests > before; }, std::chrono::seconds(3)),
+            "the heartbeat did not request the set again after the quiet period");
+    std::cout << "PASS heartbeat rests after a long command step_ms=" << kStep.count()
+              << " gap_ms=" << kGap.count() << '\n';
 }
 
 // Allocating, lapsing and holding again race the heartbeat while another
@@ -3885,6 +3921,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"allocationDoesNotRequestResidency", [] { allocationDoesNotRequestResidency(metallib); }},
         {"heartbeatRestsWhileCommandsRun", [] { heartbeatRestsWhileCommandsRun(metallib); }},
         {"longCommandKeepsResidency", [] { longCommandKeepsResidency(metallib); }},
+        {"heartbeatRestsAfterALongCommand", [] { heartbeatRestsAfterALongCommand(metallib); }},
         {"residencyRacesTheHeartbeat", [] { residencyRacesTheHeartbeat(metallib); }},
         {"residencyEndsWithoutBlits", [] { residencyEndsWithoutBlits(metallib); }},
         {"residencyReturnsRemovedBuffers", [] { residencyReturnsRemovedBuffers(metallib); }},

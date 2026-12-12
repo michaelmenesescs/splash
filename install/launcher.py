@@ -732,8 +732,8 @@ def add_serve_parser(commands):
         "--draft-model",
         type=model_artifacts.parse_draft_model,
         metavar="DRAFT",
-        help="DFlash2 draft repository or local directory to use instead of the "
-        "automatically selected one (a local directory with --model-dir)",
+        help="override the family's default DFlash2 draft with a repository or local "
+        "directory containing BF16 draft weights (a local directory with --model-dir)",
     )
     model.add_argument(
         "--draft-revision",

@@ -100,7 +100,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
   // The weights that stream from their files read on the engine's readers.
   // On Apple7/8 the floor chunk is capped as the elastic ones are
   // (ExpertStoreOptions::floorChunkBytes).
-  const bool apple7or8 = backend.capabilities().appleGpuFamily < 9;
+  const bool apple7or8 = backend.capabilities().isApple7Or8();
   const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
@@ -114,6 +114,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         SparseRowStoreOptions table = streamedTableRows(layout);
         table.cacheBytes = options.streamedTableBytes;
         table.readers = options.readers;
+        table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
           SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,

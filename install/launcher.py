@@ -806,6 +806,10 @@ def parse_args(argv=None):
             client_args = client_args[1:]
     else:
         args = parser.parse_args(argv)
+    if args.command in CONSOLE_COMMANDS:
+        # Listed for --help alone (above); main hands these to the console,
+        # which parses its own arguments, so they never parse here.
+        parser.error(f"splash {args.command} is a console command: run it via main(), not parse_args()")
     # An explicit --port wins; SPLASH_PORT is read only without one.
     args.explicit_port = args.port is not None
     if not args.explicit_port:

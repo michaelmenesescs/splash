@@ -4,6 +4,7 @@ import atexit
 import collections
 import io
 import itertools
+import json
 import os
 import select
 import signal
@@ -34,6 +35,20 @@ CONSOLE_LINES = 1024
 # takes them in milliseconds; one that stalled, or an engine slow to exit,
 # must not hold the process or the log up longer.
 LAST_LINES_SECONDS = 1.0
+
+# Where the per-request JSON lines go, and how large the file may get before it
+# is rotated once. `SPLASH_RECORDS=off` turns them off; unset writes beside the
+# console log, in the app's log directory.
+RECORDS_BYTES = 64 * 1024 * 1024
+_RECORD_SETTING = os.environ.get("SPLASH_RECORDS", "").strip()
+_RECORDS = {
+    "lock": threading.Lock(),
+    "path": (
+        None
+        if _RECORD_SETTING.lower() in ("off", "0", "no")
+        else Path(_RECORD_SETTING or Path.home() / "Library" / "Logs" / "Splash" / "records.jsonl")
+    ),
+}
 
 
 class _Console:
@@ -354,7 +369,41 @@ def _request(record):
     return [f"request {record['request_id']}"]
 
 
+def record_line(record):
+    """One JSON line per request, beside the console line, for whatever reads
+    requests without parsing prose: the per-request metrics of a Done record are
+    the only place the queue/prefill/decode split of a single request exists.
+
+    Best effort, like the other console output: a record that cannot be written
+    is a missing trace, never a failed request. `SPLASH_RECORDS` moves the file,
+    and `SPLASH_RECORDS=off` stops it; a file past 64 MiB is rotated once to
+    `.1`, which keeps a busy week's records without a log library.
+    """
+    target = _RECORDS.get("path")
+    if target is None:
+        return
+    try:
+        payload = dict(record)
+        # The console prints no timestamps; a reader of these lines needs one.
+        payload.setdefault("ts", time.time())
+        line = json.dumps(payload, separators=(",", ":"), default=str)
+        with _RECORDS["lock"]:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() and target.stat().st_size > RECORDS_BYTES:
+                    target.replace(target.with_suffix(".1"))
+            except OSError:
+                pass
+            with open(target, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+    except Exception:  # a trace that cannot be written is not a request's failure
+        pass
+
+
 def print_request(record):
+    # The same record, as one JSON line, for the trace pipeline: the console
+    # line is for a person, this one is for tools/splash_traces.py.
+    record_line(record)
     outcome = record["outcome"]
     if outcome == "error":
         parts = ["Error", *_request(record), record.get("error_code", "runtime_error")]
